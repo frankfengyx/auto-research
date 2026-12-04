@@ -1,0 +1,282 @@
+"""Protocol integration tests use a local fake CLI; no model or network calls."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from autoresearch.runner import CodexRunner
+
+
+FAKE_CLI = r'''#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+MODE = __MODE__
+LOG = Path(__LOG__)
+if '--version' in sys.argv:
+ print('codex-cli test-protocol-1'); sys.exit(0)
+LOG.with_suffix('.pid').write_text(str(os.getpid()))
+LOG.with_suffix('.env').write_text(json.dumps({key:os.environ.get(key) for key in [
+ 'CODEX_APP_TOOLS_PIPE_PATH','CODEX_INTERNAL_ORIGINATOR_OVERRIDE','CODEX_THREAD_ID',
+ 'CODEX_SESSION_ID','CODEX_TOOL_CALL_ID','CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY',
+ 'CODEX_HOME','CODEX_SANDBOX','CODEX_PERMISSION_PROFILE','OPENAI_API_KEY','_']}))
+def send(x): print(json.dumps(x),flush=True)
+def event(method,params): send({'method':method,'params':params})
+def finish(status='completed'):
+ item={'id':'answer','type':'agentMessage','text':'{"decision":"go"}','phase':'final_answer'}
+ event('item/completed',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':item})
+ event('turn/completed',{'threadId':'thread-'+str(os.getpid()),'turn':{'id':'turn-1','items':[],'status':status}})
+for line in sys.stdin:
+ msg=json.loads(line)
+ with LOG.open('a') as f: f.write(json.dumps(msg)+'\n')
+ method=msg.get('method')
+ if not method:
+  if msg.get('id')==900: finish('interrupted')
+  continue
+ if 'id' not in msg: continue
+ rid=msg['id']
+ if method=='initialize':
+  if MODE=='handshake_hang': continue
+  send({'id':rid,'result':{'userAgent':'test'}})
+ elif method=='account/read':
+  account=None if MODE=='signed_out' else {'type':'chatgpt','email':'private@example.test'}
+  send({'id':rid,'result':{'account':account,'requiresOpenaiAuth':True}})
+ elif method=='config/read':
+  send({'id':rid,'result':{'config':{'mcp_servers':{'external':{}},'plugins':{'example':{}}}}})
+ elif method=='thread/start':
+  if MODE=='rpc_error':
+   send({'id':rid,'error':{'code':-32602,'message':'Invalid sandbox config'}})
+  else: send({'id':rid,'result':{'thread':{'id':'thread-'+str(os.getpid())}}})
+ elif method=='turn/start':
+  if MODE=='eof': sys.exit(2)
+  if MODE=='invalid_json': print('not json',flush=True); continue
+  # Notifications deliberately arrive before the response to test buffering.
+  event('item/agentMessage/delta',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','itemId':'answer','delta':'{"decision":'})
+  send({'id':rid,'result':{'turn':{'id':'turn-1','items':[],'status':'inProgress'}}})
+  if MODE in ('hang','ignore_interrupt'): continue
+  if MODE=='approval':
+   send({'id':900,'method':'item/commandExecution/requestApproval','params':{'command':'outside-project'}}); continue
+  if MODE=='user_input':
+   send({'id':900,'method':'item/tool/requestUserInput','params':{'questions':[]}}); continue
+  if MODE=='unknown_request':
+   send({'id':900,'method':'example/unsupported','params':{}}); continue
+  if MODE=='model_error':
+   event('error',{'threadId':'thread-'+str(os.getpid()),'error':{'message':'Model unavailable'},'willRetry':False}); continue
+  if MODE=='retry':
+   print(json.dumps({'target':'codex_core::responses_retry','fields':{'retries':1,'max_retries':5,'sampling_error':'request timed out','secret':'must-not-leak'}}),file=sys.stderr,flush=True)
+   continue
+  event('item/started',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':{'type':'reasoning','id':'r','text':'internal'}})
+  event('item/completed',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':{'type':'agentMessage','id':'comment','text':'Working...','phase':'commentary'}})
+  event('thread/tokenUsage/updated',{'threadId':'thread-'+str(os.getpid()),'tokenUsage':{'total':{'totalTokens':10}}})
+  finish()
+ elif method=='turn/interrupt':
+  if MODE=='ignore_interrupt': continue
+  send({'id':rid,'result':{}}); finish('interrupted')
+'''
+
+
+class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="autoresearch-runner-test-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.events = []
+        self.cancel = asyncio.Event()
+
+    def runner(self, mode="success", **kwargs):
+        self.log = self.root / (mode + ".jsonl")
+        executable = self.root / ("codex-" + mode)
+        executable.write_text(FAKE_CLI.replace("__MODE__", repr(mode)).replace("__LOG__", repr(str(self.log))))
+        executable.chmod(0o700)
+        return CodexRunner(binary=str(executable), request_timeout=1,
+                           interrupt_grace_seconds=0.1, **kwargs)
+
+    async def event(self, event):
+        self.events.append(event)
+
+    def requests(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def assert_reaped(self):
+        pid = int(self.log.with_suffix(".pid").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    async def test_streaming_final_text_schema_and_scoped_permissions(self):
+        schema = {"type": "object", "properties": {"decision": {"type": "string"}},
+                  "required": ["decision"], "additionalProperties": False}
+        result = await self.runner().run(self.root, "Research this", self.event,
+                                         self.cancel, output_schema=schema)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.text, '{"decision":"go"}')
+        self.assertTrue(result.thread_id.startswith("thread-"))
+        self.assertEqual(result.turn_id, "turn-1")
+        self.assertIn("assistant_delta", [x["type"] for x in self.events])
+        self.assertIn("usage", [x["type"] for x in self.events])
+        self.assertNotIn("internal", json.dumps(self.events))
+        requests = {m.get("method"): m.get("params") for m in self.requests()}
+        self.assertIn("initialized", requests)
+        thread = requests["thread/start"]
+        self.assertEqual(thread["approvalPolicy"], "never")
+        self.assertEqual(thread["config"]["project_doc_max_bytes"], 0)
+        self.assertFalse(thread["config"]["mcp_servers"]["external"]["enabled"])
+        self.assertFalse(thread["config"]["skills"]["include_instructions"])
+        self.assertEqual(thread["config"]["web_search"], "disabled")
+        turn = requests["turn/start"]
+        self.assertEqual(turn["outputSchema"], schema)
+        self.assertEqual(turn["effort"], "medium")
+        self.assertEqual(turn["sandboxPolicy"]["writableRoots"], [str(self.root.resolve())])
+        self.assertFalse(turn["sandboxPolicy"]["networkAccess"])
+        self.assertTrue(turn["sandboxPolicy"]["excludeSlashTmp"])
+        self.assert_reaped()
+
+    async def test_each_role_gets_fresh_thread_and_reviewer_is_readonly(self):
+        runner = self.runner()
+        a = await runner.run(self.root, "Write", self.event, self.cancel)
+        b = await runner.run(self.root, "Review", self.event, self.cancel, role="reviewer")
+        self.assertNotEqual(a.thread_id, b.thread_id)
+        requests = self.requests()
+        self.assertEqual(len([x for x in requests if x.get("method") == "thread/start"]), 2)
+        self.assertFalse(any(x.get("method") in {"thread/resume", "thread/fork"} for x in requests))
+        last = [x for x in requests if x.get("method") == "turn/start"][-1]
+        self.assertEqual(last["params"]["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+        threads = [x for x in requests if x.get("method") == "thread/start"]
+        self.assertEqual(threads[-1]["params"]["config"]["web_search"], "live")
+
+    async def test_status_never_starts_a_thread_or_exposes_account_identity(self):
+        status = await self.runner().status()
+        self.assertTrue(status["installed"])
+        self.assertTrue(status["ready"])
+        self.assertFalse(status["model_verified"])
+        self.assertNotIn("private@example.test", json.dumps(status))
+        self.assertFalse(any(x.get("method") in {"thread/start", "turn/start"} for x in self.requests()))
+        self.assert_reaped()
+
+    async def test_signed_out_status(self):
+        status = await self.runner("signed_out").status()
+        self.assertTrue(status["available"])
+        self.assertFalse(status["ready"])
+        self.assertIn("sign-in", status["error"])
+
+    async def test_missing_binary(self):
+        runner = CodexRunner(binary=str(self.root / "missing"))
+        self.assertFalse((await runner.status())["installed"])
+        result = await runner.run(self.root, "x", self.event, self.cancel)
+        self.assertIsNotNone(result.error)
+
+    async def test_cancel_interrupts_and_reaps_owned_process(self):
+        runner = self.runner("hang")
+        started = asyncio.Event()
+        async def callback(event):
+            await self.event(event)
+            if event["type"] == "started": started.set()
+        task = asyncio.create_task(runner.run(self.root, "x", callback, self.cancel))
+        await asyncio.wait_for(started.wait(), 2)
+        self.cancel.set()
+        result = await asyncio.wait_for(task, 2)
+        self.assertEqual(result.error, "cancelled")
+        self.assertTrue(any(x.get("method") == "turn/interrupt" for x in self.requests()))
+        self.assert_reaped()
+
+    async def test_timeout_forces_cleanup_when_interrupt_is_ignored(self):
+        result = await self.runner("ignore_interrupt", timeout_seconds=1).run(
+            self.root, "x", self.event, self.cancel)
+        self.assertEqual(result.error, "timeout")
+        self.assertTrue(any(x.get("method") == "turn/interrupt" for x in self.requests()))
+        self.assert_reaped()
+
+    async def test_transport_failures_cannot_be_reported_as_success(self):
+        for mode in ("eof", "invalid_json", "rpc_error"):
+            with self.subTest(mode=mode):
+                result = await self.runner(mode).run(self.root, "x", self.event, self.cancel)
+                self.assertIsNotNone(result.error)
+                self.assert_reaped()
+
+    async def test_approval_user_input_and_unknown_requests_fail_closed(self):
+        for mode, expected in (("approval", {"decision": "cancel"}),
+                               ("user_input", {"answers": {}}), ("unknown_request", None)):
+            with self.subTest(mode=mode):
+                result = await self.runner(mode).run(self.root, "x", self.event, self.cancel)
+                self.assertIsNotNone(result.error)
+                replies = [x for x in self.requests() if x.get("id") == 900]
+                self.assertEqual(len(replies), 1)
+                if expected is not None:
+                    self.assertEqual(replies[0]["result"], expected)
+                else:
+                    self.assertEqual(replies[0]["error"]["code"], -32601)
+                self.assert_reaped()
+
+    async def test_cancellation_during_handshake(self):
+        task = asyncio.create_task(self.runner("handshake_hang").run(
+            self.root, "x", self.event, self.cancel))
+        for _ in range(100):
+            if self.log.exists():
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(self.log.exists())
+        self.cancel.set()
+        result = await asyncio.wait_for(task, 1)
+        self.assertEqual(result.error, "cancelled")
+        self.assert_reaped()
+
+    async def test_callback_failure_terminates_model_work(self):
+        async def broken(event):
+            raise RuntimeError("database unavailable")
+        result = await self.runner("hang").run(self.root, "x", broken, self.cancel)
+        self.assertEqual(result.error, "database unavailable")
+        self.assert_reaped()
+
+    async def test_pre_cancelled_request_never_launches_process(self):
+        runner = self.runner()
+        self.cancel.set()
+        result = await runner.run(self.root, "x", self.event, self.cancel)
+        self.assertEqual(result.error, "cancelled")
+        self.assertFalse(self.log.exists())
+
+    async def test_terminal_model_error_does_not_wait_for_turn_completion(self):
+        result = await self.runner("model_error").run(self.root, "x", self.event, self.cancel)
+        self.assertEqual(result.error, "Model unavailable")
+        self.assert_reaped()
+
+    async def test_retry_diagnostics_preserve_cause_without_raw_stderr(self):
+        result = await self.runner("retry", timeout_seconds=1.5).run(
+            self.root, "x", self.event, self.cancel)
+        self.assertEqual(result.error, "timeout: Codex model request timed out")
+        self.assertIn("retrying", [x["type"] for x in self.events])
+        self.assertNotIn("must-not-leak", json.dumps(self.events))
+        self.assert_reaped()
+
+    async def test_per_task_no_web_and_effort_override(self):
+        result = await self.runner(reasoning_effort="low").run(
+            self.root, "x", self.event, self.cancel, role="lead", allow_web=False)
+        self.assertIsNone(result.error)
+        requests = {m.get("method"): m.get("params") for m in self.requests()}
+        self.assertEqual(requests["thread/start"]["config"]["web_search"], "disabled")
+        self.assertEqual(requests["turn/start"]["effort"], "low")
+
+    async def test_host_chat_bridge_is_not_inherited_and_auth_sandbox_are_preserved(self):
+        removed = {key: "host-only" for key in (
+            "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+            "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID",
+            "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY")}
+        # Python preserves invalid POSIX environment bytes via surrogateescape;
+        # Codex's Rust environment iterator otherwise panics on this shell value.
+        removed["_"] = "/project/invalid-\udc83\udcb1/.venv/bin/python"
+        preserved = {"CODEX_HOME": str(self.root / "test-codex-home"),
+                     "CODEX_SANDBOX": "test-sandbox-marker",
+                     "CODEX_PERMISSION_PROFILE": "test-profile",
+                     "OPENAI_API_KEY": "fake-test-key-not-a-credential"}
+        with patch.dict(os.environ, {**removed, **preserved}):
+            result = await self.runner().run(self.root, "x", self.event, self.cancel)
+            self.assertIsNone(result.error)
+            child = json.loads(self.log.with_suffix(".env").read_text())
+            self.assertTrue(all(child[key] is None for key in removed))
+            self.assertEqual({key: child[key] for key in preserved}, preserved)
+            self.assertEqual({key: os.environ[key] for key in removed}, removed)
+
+
+if __name__ == "__main__":
+    unittest.main()

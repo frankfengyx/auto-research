@@ -1,0 +1,212 @@
+import { test, expect } from '@playwright/test'
+
+const zhHomeTitle = '让想法走向可验证的发现。'
+const enHomeTitle = 'Turn ideas into verifiable discoveries.'
+const zhDemoBanner = '演示空间 · 内容为预置样例，未执行真实模型或实验。'
+const enDemoBanner = 'Demo workspace · Preset examples only. No real models or experiments were run.'
+
+// The QA service uses its own temporary data directory and a nonexistent Codex
+// executable. Real projects below are only created or given reference files.
+// Message submission and decisions are exercised exclusively in demo projects.
+
+test('language persists, home is the entry point, and the compact rail can switch languages', async ({ page, request }) => {
+  const seed = await request.post('/api/projects', { data: {
+    name: 'Context selection', goal: 'Compare small, inspectable context retrieval strategies.', language: 'en',
+  } })
+  expect(seed.ok()).toBeTruthy()
+  const project = await seed.json()
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: zhHomeTitle })).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
+  await expect(page.locator('.home-project-card').filter({ hasText: 'Context selection' })).toBeVisible()
+  await expect(page.locator('.composer')).toHaveCount(0)
+  await page.screenshot({ path: '../test-results/home-zh.png' })
+
+  await page.getByRole('button', { name: 'Switch to English' }).click()
+  await expect(page.getByRole('heading', { name: enHomeTitle })).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+  await expect(page.getByRole('button', { name: 'Explore a demo project' })).toBeVisible()
+  await page.screenshot({ path: '../test-results/home-en.png' })
+  expect(await page.evaluate(() => localStorage.getItem('auto-research-locale'))).toBe('en')
+
+  await page.getByLabel('Switch research project').selectOption(project.id)
+  await expect(page.getByRole('heading', { name: project.name, exact: true })).toBeVisible()
+  await page.reload()
+  await expect(page.getByRole('heading', { name: enHomeTitle })).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+  await expect(page.getByLabel('Switch research project')).toHaveValue('')
+  await page.getByRole('button', { name: 'Collapse sidebar' }).click()
+  await expect(page.getByRole('button', { name: '切换到中文' })).toBeVisible()
+  await page.getByRole('button', { name: '切换到中文' }).click()
+  await expect(page.getByRole('heading', { name: zhHomeTitle })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Switch to English' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '返回首页' })).toBeVisible()
+  await page.getByRole('button', { name: 'Switch to English' }).click()
+  await expect(page.getByRole('button', { name: 'Back to home' })).toBeVisible()
+  await page.reload()
+  await expect(page.getByRole('heading', { name: enHomeTitle })).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+})
+
+test('demo history survives a reload to home and inspecting artifacts preserves chat', async ({ page, request }) => {
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.goto('/')
+  const createdResponse = page.waitForResponse(response => response.url().endsWith('/api/demo') && response.request().method() === 'POST')
+  await page.getByRole('button', { name: '看看演示项目' }).click()
+  const project = await (await createdResponse).json()
+  await expect(page.getByText(zhDemoBanner)).toBeVisible()
+  await expect(page.getByRole('complementary', { name: '产物与资料查看器' })).toHaveCount(0)
+  await page.getByRole('button', { name: '查看最新产物' }).click()
+  const viewer = page.getByRole('complementary', { name: '产物与资料查看器' })
+  await expect(viewer).toBeVisible()
+  await expect(page.getByRole('textbox', { name: '发送给研究助手的消息' })).toBeVisible()
+  const before = (await viewer.boundingBox())!.width
+  await page.getByRole('separator', { name: '调整产物查看器宽度' }).focus()
+  await page.keyboard.press('ArrowLeft')
+  await expect.poll(async () => (await viewer.boundingBox())!.width).toBeGreaterThan(before)
+  await page.screenshot({ path: '../test-results/workspace-desktop.png' })
+  await page.getByRole('button', { name: '关闭产物查看器' }).click()
+  await page.getByRole('button', { name: /失败后增量读取/ }).click()
+  await page.getByRole('button', { name: '确认选择' }).click()
+  await expect(page.getByText('演示选择已保存。这不会执行实验或调用Codex。')).toBeVisible()
+  await page.getByRole('textbox', { name: '发送给研究助手的消息' }).fill('只测试界面，不执行研究。')
+  await page.getByRole('button', { name: '发送消息' }).click()
+  await expect(page.getByText('只测试界面，不执行研究。', { exact: true })).toBeVisible()
+
+  // Even a legacy persisted selection must not reopen a project automatically.
+  await page.evaluate(id => localStorage.setItem('auto-research-project', id), project.id)
+  await page.reload()
+  await expect(page.getByRole('heading', { name: zhHomeTitle })).toBeVisible()
+  await expect(page.getByText(zhDemoBanner)).toHaveCount(0)
+  await expect(page.getByLabel('切换研究项目')).toHaveValue('')
+  await expect(page.locator('.home-project-card').filter({ hasText: project.name })).toHaveCount(0)
+  await page.getByLabel('切换研究项目').selectOption(project.id)
+  await expect(page.getByText('只测试界面，不执行研究。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '确认选择' })).toHaveCount(0)
+  const detail = await (await request.get(`/api/projects/${project.id}`)).json()
+  expect(detail.decisions.some((decision: { status: string; selected_option_id: string }) => decision.status === 'resolved' && decision.selected_option_id === 'incremental')).toBeTruthy()
+  expect(detail.runs.every((run: { is_demo: boolean; thread_id: string | null }) => run.is_demo && run.thread_id === null)).toBeTruthy()
+  expect(errors).toEqual([])
+})
+
+test('new project can inspect original reference without starting research', async ({ page, request }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: /^新建研究/ }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('项目名称').fill(`浏览器验证 ${Date.now()}`)
+  await dialog.getByLabel('想研究什么').fill('仅验证文件上传与预览。')
+  await dialog.getByRole('radio', { name: /限额内自主/ }).check()
+  const createdResponse = page.waitForResponse(response => response.url().endsWith('/api/projects') && response.request().method() === 'POST')
+  await dialog.getByRole('button', { name: /创建/ }).click()
+  const project = await (await createdResponse).json()
+  await expect(dialog).not.toBeVisible()
+  await page.getByLabel('上传参考文件').setInputFiles({
+    name: 'reference.txt', mimeType: 'text/plain', buffer: Buffer.from('这是原始参考资料。\n验证中文文件预览。'),
+  })
+  await page.getByRole('button', { name: /reference.txt/ }).click()
+  await expect(page.getByRole('complementary', { name: '产物与资料查看器' })).toContainText('验证中文文件预览。')
+  await expect(page.getByText('准备就绪', { exact: true })).toBeVisible()
+  await expect(page.locator('.mode-label')).toHaveText('授权范围内自主')
+  expect((await (await request.get(`/api/projects/${project.id}`)).json()).runs).toHaveLength(0)
+})
+
+test('English project creation and reference inspection use English without running a model', async ({ page, request }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Switch to English' }).click()
+  await page.getByRole('button', { name: /^New research/ }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByRole('heading', { name: 'Start a research project' })).toBeVisible()
+  await dialog.getByLabel('Project name', { exact: true }).fill(`English project ${Date.now()}`)
+  await dialog.getByLabel('What do you want to research?').fill('Only inspect reference files. Do not execute research.')
+  await dialog.getByRole('radio', { name: /Autonomous within limits/ }).check()
+  await expect(dialog.getByText('Each round is limited to 20 minutes and 8 work steps. Progress stops when either limit is reached.')).toBeVisible()
+  const createdResponse = page.waitForResponse(response => response.url().endsWith('/api/projects') && response.request().method() === 'POST')
+  await dialog.getByRole('button', { name: 'Create project' }).click()
+  const response = await createdResponse
+  expect(response.request().postDataJSON().language).toBe('en')
+  expect(response.request().headers()['accept-language']).toBe('en')
+  const project = await response.json()
+  expect(project.language).toBe('en')
+  expect(project.mode).toBe('autonomous')
+  await expect(page.getByText(/Your project is ready\. Upload references/)).toBeVisible()
+  await expect(page.getByRole('textbox', { name: 'Message to the research assistant' })).toBeVisible()
+  await page.getByLabel('Upload reference files').setInputFiles({
+    name: 'english-reference.json', mimeType: 'application/json', buffer: Buffer.from('{"purpose":"UI-only verification","run_model":false}'),
+  })
+  await page.getByRole('button', { name: /english-reference.json/ }).click()
+  const viewer = page.getByRole('complementary', { name: 'Artifact and reference viewer' })
+  await expect(viewer).toContainText('UI-only verification')
+  await expect(viewer.getByText('Original reference')).toBeVisible()
+  await expect(viewer.getByRole('link', { name: 'Download', exact: true })).toBeVisible()
+  const detail = await (await request.get(`/api/projects/${project.id}`)).json()
+  expect(detail.runs).toHaveLength(0)
+  expect(detail.messages.at(-1).content).toContain('reference')
+  await page.getByRole('button', { name: 'Home', exact: true }).click()
+  await expect(page.getByRole('heading', { name: enHomeTitle })).toBeVisible()
+  await expect(page.locator('.home-project-card').filter({ hasText: project.name })).toBeVisible()
+})
+
+test('English demo localizes new content and preserves existing content when UI language changes', async ({ page, request }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Switch to English' }).click()
+  const createdResponse = page.waitForResponse(response => response.url().endsWith('/api/demo') && response.request().method() === 'POST')
+  await page.getByRole('button', { name: 'Explore a demo project' }).click()
+  const response = await createdResponse
+  expect(response.request().postDataJSON()).toEqual({ language: 'en' })
+  const project = await response.json()
+  expect(project.language).toBe('en')
+  await expect(page.getByText(enDemoBanner)).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Demo: choose a pilot direction' })).toBeVisible()
+  await expect(page.getByText(/This inspectable demo groups artifacts/)).toBeVisible()
+  await page.getByRole('button', { name: 'View latest artifact' }).click()
+  await expect(page.getByRole('complementary', { name: 'Artifact and reference viewer' })).toContainText('Demo data · No experiments executed')
+  await page.getByRole('button', { name: 'Close file viewer' }).click()
+  const messageResponse = page.waitForResponse(response => /\/messages$/.test(response.url()) && response.request().method() === 'POST')
+  await page.getByRole('textbox', { name: 'Message to the research assistant' }).fill('This is a UI test. Do not run research.')
+  await page.getByRole('button', { name: 'Send message' }).click()
+  expect((await messageResponse).request().postDataJSON().language).toBe('en')
+  await expect(page.getByText('This is a UI test. Do not run research.', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '切换到中文' }).click()
+  await expect(page.getByText(zhDemoBanner)).toBeVisible()
+  await expect(page.getByText(/This inspectable demo groups artifacts/)).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Demo: choose a pilot direction' })).toBeVisible()
+  const detail = await (await request.get(`/api/projects/${project.id}`)).json()
+  expect(detail.runs.every((run: { is_demo: boolean; thread_id: string | null }) => run.is_demo && run.thread_id === null)).toBeTruthy()
+  await page.reload()
+  await expect(page.getByRole('heading', { name: zhHomeTitle })).toBeVisible()
+  await expect(page.getByText(zhDemoBanner)).toHaveCount(0)
+})
+
+test('evidence links open the inspector without navigating away', async ({ page }) => {
+  await page.route(/\/api\/projects\/proj_[^/]+$/, async route => {
+    if (route.request().method() !== 'GET') return route.continue()
+    const response = await route.fetch()
+    const detail = await response.json()
+    const artifact = detail.artifacts?.[0]
+    if (artifact) detail.messages.push({ id: 'ui-fixture-link', role: 'assistant',
+      content: `[关联证据](#artifact/${artifact.id}) · [缺失证据](#artifact/art_missing)` })
+    await route.fulfill({ response, json: detail })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '看看演示项目' }).click()
+  await page.getByRole('link', { name: '关联证据' }).click()
+  await expect(page.getByRole('complementary', { name: '产物与资料查看器' })).toBeVisible()
+  await expect(page).toHaveURL(/\/$/)
+  await page.getByRole('link', { name: '缺失证据' }).click()
+  await expect(page.getByRole('alert')).toBeVisible()
+  await page.getByRole('button', { name: 'Switch to English' }).click()
+  await expect(page.getByRole('alert')).toContainText('The linked research artifact could not be found')
+})
+
+test('compact viewport keeps navigation, language switch and composer usable', async ({ page }) => {
+  await page.setViewportSize({ width: 768, height: 900 })
+  await page.goto('/')
+  await page.getByRole('button', { name: '看看演示项目' }).click()
+  await expect(page.getByRole('textbox', { name: '发送给研究助手的消息' })).toBeVisible()
+  await page.getByRole('button', { name: '收起侧边栏' }).click()
+  await expect(page.getByRole('button', { name: '展开侧边栏' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Switch to English' })).toBeVisible()
+  await page.screenshot({ path: '../test-results/workspace-compact.png' })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy()
+})

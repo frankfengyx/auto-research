@@ -1,0 +1,10 @@
+export interface Project { id: string; language?: 'zh' | 'en'; name: string; goal?: string; status: string; current_stage?: string; mode?: string; is_demo?: boolean; created_at?: string; [key: string]: unknown }
+export interface Message { id: string; role: string; content: string; created_at?: string; agent_role?: string; [key: string]: unknown }
+export interface Artifact { id: string; title?: string; name?: string; filename?: string; kind?: string; mime_type?: string; stage?: string; version?: number; created_at?: string; validation_status?: string; [key: string]: unknown }
+export interface DecisionOption { id: string; label: string; description?: string; recommended?: boolean }
+export interface Decision { id: string; type?: string; kind?: string; title: string; description?: string; status: string; options: DecisionOption[]; selected_option_id?: string; created_at?: string; [key: string]: unknown }
+export interface Reference { id: string; mime_type?: string; name?: string; filename?: string; size?: number; created_at?: string; [key: string]: unknown }
+export interface Run { id: string; role?: string; agent_role?: string; status: string; summary?: string; stage?: string; [key: string]: unknown }
+export interface Event { id?: string; type?: string; content?: string; message?: string; created_at?: string; [key: string]: unknown }
+export interface ProjectDetail { project: Project; messages: Message[]; artifacts: Artifact[]; decisions: Decision[]; runs: Run[]; references: Reference[]; events: Event[] }
+export interface Status { ready?: boolean; codex_available?: boolean; authenticated?: boolean; status?: string; message?: string; [key: string]: unknown }

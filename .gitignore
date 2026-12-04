@@ -1,0 +1,21 @@
+# Read-only external research snapshots; versions are recorded in research/.
+/references/
+/research/
+/dist/
+/.venv/
+/data/
+/.data/
+/frontend/node_modules/
+/frontend/dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+/test-results/
+/frontend/test-results/
+/frontend/playwright-report/
