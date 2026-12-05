@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .i18n import translate
+from .runtime import default_runtime
 
 
 def now() -> str:
@@ -68,6 +69,11 @@ class Store:
         obj = json.loads(row["body"])
         if row["kind"] == "project":
             obj.setdefault("language", "zh")
+            obj.setdefault("runtime", default_runtime())
+            obj.setdefault("batch_runtime", None)
+        elif row["kind"] == "run":
+            obj.setdefault("requested_runtime", None)
+            obj.setdefault("resolved_runtime", None)
         return obj
 
     def update(self, ident: str, **changes) -> dict:
@@ -93,6 +99,12 @@ class Store:
         if kind == "project":
             for obj in objects:
                 obj.setdefault("language", "zh")
+                obj.setdefault("runtime", default_runtime())
+                obj.setdefault("batch_runtime", None)
+        elif kind == "run":
+            for obj in objects:
+                obj.setdefault("requested_runtime", None)
+                obj.setdefault("resolved_runtime", None)
         return objects
 
     def text(self, project_id: str, source: str, **values) -> str:
@@ -136,6 +148,8 @@ class Store:
         checkpoint = {
             "project_id": project_id, "goal": p["goal"], "plan_version": p["plan_version"],
             "stage": p["current_stage"], "status": p["status"], "mode": p["mode"], "language": p["language"],
+            "runtime": p["runtime"], "batch_runtime": p.get("batch_runtime"),
+            "batch_requested_runtime": p.get("batch_requested_runtime"),
             "pipeline": p.get("pipeline", {}), "budget_used_steps": p["budget_used_steps"],
             "max_steps": p["max_steps"], "max_minutes": p["max_minutes"],
             "run_seconds": p.get("run_seconds", 0), "updated_at": now(),

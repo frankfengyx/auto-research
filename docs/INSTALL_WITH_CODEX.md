@@ -1,43 +1,47 @@
 # Install with Codex / 让 Codex 帮你安装
 
-For the Codex agent carrying out an installation request. Complete setup, start the service, and verify it; do not stop at printing commands. macOS is tested; Linux is a trial target. Native Windows is not supported by these scripts.
+For the Codex agent carrying out an installation request: complete setup, startup and verification; do not stop at printing commands. Codex is the installer, but the user may choose **Codex, Qwen Code, Kimi Code or WorkBuddy** for research. Install only the chosen runtime. macOS is tested; Linux is a trial target; native Windows is unsupported.
 
-本说明供接受安装请求的 Codex 执行。请完成安装、启动和验证，不要只提供命令。macOS 已验证，Linux 可试用；这些脚本不支持原生 Windows。
+本说明供执行安装任务的 Codex 使用：完成安装、启动和验证，不要只提供命令。安装助手是 Codex，研究 agent 可以选择 **Codex、Qwen Code、Kimi Code 或 WorkBuddy**，无需全部安装。macOS 已验证，Linux 可试用，暂不支持原生 Windows。
 
-1. **Get the source / 获取源码**
+1. **Source and choice / 源码与选择**
 
-   Use the checkout the user supplied, or clone `https://github.com/frankfengyx/auto-research` into a new directory. Read this guide and the launch scripts before running them. Preserve existing files, uncommitted changes, research data and tool settings; do not reset or overwrite an existing directory.
+   Use the supplied checkout, or clone `https://github.com/frankfengyx/auto-research` into a new directory. Read this guide, [RUNTIMES.md](RUNTIMES.md) and the launch scripts. Preserve existing files, uncommitted changes, data and tool settings. Use the user's stated agent choice. If none is stated, reuse a supported installed CLI for verification and leave project selection to the UI; if no supported CLI is installed, ask which to install while completing independent app setup. Do not silently install all four.
 
-   优先使用用户提供的现有仓库，否则将 `https://github.com/frankfengyx/auto-research` 克隆到新目录。先阅读本说明和启动脚本，保留已有文件、未提交修改、研究数据和工具配置，不重置或覆盖现有目录。
+   优先使用现有仓库，否则克隆到新目录。先读本说明、[运行器指南](RUNTIMES.md)和启动脚本，保留已有文件、未提交修改、研究数据和工具配置。按用户已选的 agent 安装；未选择时复用已安装的受支持 CLI 完成检查，研究时再在界面选择。没有受支持 CLI 时再询问安装哪家，同时继续独立的应用安装。不要默认安装全部四家。
 
-2. **Check prerequisites / 检查依赖与登录**
+2. **Dependencies and sign-in / 依赖与登录**
 
-   Check `python3 --version` (3.11+), `node --version` (20+), `npm --version`, and `codex --version`. The public compatibility target is `@openai/codex@0.174.0`. Use the machine's existing package manager to install missing prerequisites within the granted permissions; request elevated permission only when needed. Do not replace the running Codex or overwrite a user's global installation/configuration. If a separate Codex version is needed, install it under a separate user-owned npm prefix and pass its absolute executable path as `AUTORESEARCH_CODEX_BIN` when starting the service.
+   Check Python 3.11+, npm, and Node.js: 20+ builds the UI, Qwen Code needs 22+, Kimi Code needs 22.19+; 22.19+ is recommended across choices. Check the selected CLI against the versions in [RUNTIMES.md](RUNTIMES.md). Install missing dependencies with an existing package manager within granted permissions. Do not replace the running installer or overwrite global tools/configuration. For a separate CLI version, use a user-owned npm prefix and pass the selected executable's absolute path through its `AUTORESEARCH_*_BIN` variable. Ensure its supported Node version is also on the service's `PATH`.
 
-   检查 Python 3.11+、Node.js 20+、npm 和 Codex 版本，公开兼容目标为 `@openai/codex@0.174.0`。缺依赖时优先使用本机已有包管理器，在已获权限范围内安装；确需提权再请求。不替换正在运行的 Codex，不覆盖用户的全局工具或配置；需要单独版本时安装到独立的用户 npm prefix，并在启动时通过 `AUTORESEARCH_CODEX_BIN` 传入其可执行文件绝对路径。
+   检查 Python 3.11+、npm 和 Node.js：构建界面需要 20+，Qwen Code 需要 22+，Kimi Code 需要 22.19+；建议统一使用 22.19+。所选 CLI 的兼容版本见运行器指南。缺依赖时使用本机已有包管理器，在已获权限内安装；确需提权再请求。不替换正在执行安装的工具，不覆盖全局工具或配置。需要独立 CLI 版本时放在用户自己的 npm prefix，通过对应 `AUTORESEARCH_*_BIN` 指定绝对路径，并确保服务的 `PATH` 中有兼容的 Node。
 
-   Reuse an existing Codex login. If sign-in is required, let the user complete `codex login` with the selected executable in their own terminal/browser. Never request passwords, tokens or copied credential files. You can finish installing the app while awaiting sign-in, but report that research execution is not ready yet.
+   Reuse the selected CLI's local login and model configuration. If sign-in is needed, the user completes it in their own terminal/browser. Never request passwords, tokens or copied credential files. Finish app setup while waiting, but report research execution as not ready.
 
-   复用已有登录；需要登录时，由用户本人在终端/浏览器完成所选 Codex 的 `login`。不要索取密码、token 或凭据文件。等待登录期间可完成应用安装，但要明确真实研究运行尚未就绪。
+   复用所选 CLI 的本机登录和模型配置。需要登录时由用户本人在终端/浏览器完成，不索取密码、token 或凭据文件。等待登录时可继续安装应用，但真实研究运行仍未就绪。
 
 3. **Install and start / 安装与启动**
 
-   From the repository root, run `./scripts/setup.sh`; it creates `.venv`, installs locked dependencies and builds the UI. Then run `./scripts/start.sh` in a persistent terminal/process session. It listens on `127.0.0.1:8000`. Record the process/session you started and how to stop it. If a verified instance of this checkout already runs, reuse it rather than launching a second backend against the same data directory.
+   Run `./scripts/setup.sh` from the repository root, then `./scripts/start.sh` in a persistent process session. Setup creates `.venv`, installs locked dependencies and builds the UI. Record your process/session and how to stop it. Reuse a verified running instance of this checkout; do not launch another backend against its data directory.
 
-   在仓库根目录执行 `./scripts/setup.sh`，由脚本创建 `.venv`、安装锁定依赖并构建界面；然后在可持续运行的终端/进程会话中执行 `./scripts/start.sh`。默认监听 `127.0.0.1:8000`。记录本次启动的进程/会话及停止方式；若已确认同一仓库的实例在运行，复用它，不对同一数据目录重复启动后端。
+   在仓库根目录执行 `./scripts/setup.sh`，再在可持续运行的进程会话中执行 `./scripts/start.sh`。脚本创建 `.venv`、安装锁定依赖并构建界面。记录本次启动的进程/会话和停止方式；同一仓库已有可用实例时复用，不对同一数据目录重复启动后端。
 
-   If the port belongs to another process, leave it alone and choose a free port, for example `AUTORESEARCH_PORT=8001 ./scripts/start.sh`. Keep localhost binding. Use the chosen Codex path and other required environment variables in this same launch. Do not invoke the app's research workflow, a paid smoke test, or another agent to recursively run this installation.
+   Keep localhost binding. If port 8000 is occupied, leave the existing process alone and choose another port, e.g. `AUTORESEARCH_PORT=8001 ./scripts/start.sh`. Pass runtime paths and any required `PATH` in this same launch. Do not invoke the application's research workflow, a paid smoke test, or another agent to recursively perform installation.
 
-   端口被其他进程占用时不要杀进程，选择空闲端口，例如 `AUTORESEARCH_PORT=8001 ./scripts/start.sh`；保持本机监听，将所选 Codex 路径等环境变量一并传给此次启动。不要通过应用内研究任务、付费 smoke 测试或另一个 agent 递归执行安装。
+   保持本机监听。8000 端口被占用时不杀用户进程，改用空闲端口，例如 `AUTORESEARCH_PORT=8001 ./scripts/start.sh`。将 CLI 路径和所需 `PATH` 一并传给此次启动。不要通过应用内研究任务、付费 smoke 测试或另一个 agent 递归执行安装。
 
-4. **Verify the running service / 验证实际运行**
+4. **Verify / 验证**
 
-   Use HTTP requests against the chosen port: `GET /api/health` must return HTTP 200 with `ok: true`; `GET /` must serve the built UI; inspect `GET /api/status` and its `codex.ready`/`error` fields. These routes are defined in `backend/autoresearch/app.py`. Check that the process remains alive after startup; if browser tools are available, open the UI too. Status checks do not call a model, and a successful login check does not prove a research task succeeded. Report any failing check and its cause instead of claiming installation is complete.
+   Against the actual port, verify `GET /api/health` returns 200 and `ok: true`, and `GET /` serves the built UI. Inspect `GET /api/runtimes?refresh=true`: find the chosen agent's `installed`, `ready`, `error` and model catalog. These routes are defined in `backend/autoresearch/app.py`. Confirm the process remains alive; open the UI if browser tools are available. Verify the selected agent's local execution support as described in RUNTIMES.md; do not enable unrestricted execution to bypass a missing sandbox.
 
-   用所选端口发起 HTTP 请求：`GET /api/health` 应返回 200 且 `ok: true`；`GET /` 应返回构建后的界面；检查 `GET /api/status` 的 `codex.ready` 和 `error`。实际路由位于 `backend/autoresearch/app.py`。确认服务启动后持续存活；有浏览器工具时再打开界面。状态检查不调用模型，登录正常也不等于研究任务验证通过。检查失败时说明原因，不宣称安装完成。
+   使用实际端口检查：`GET /api/health` 返回 200 且 `ok: true`；`GET /` 返回构建后的界面；从 `GET /api/runtimes?refresh=true` 检查所选 agent 的 `installed`、`ready`、`error` 和模型目录。路由位于 `backend/autoresearch/app.py`。确认服务持续存活，有浏览器工具时打开界面。按运行器指南核对本地执行支持，不为绕过缺失沙箱启用无限制执行。
 
-5. **Hand over / 交付访问方式**
+   These checks send no model request, though the upstream CLI may create installation or session metadata. `ready` means local setup checks passed, not that a model or experiment succeeded. Report failed checks and remaining sign-in/setup steps accurately.
 
-   Give the actual local URL, install directory, observed versions/check results, and the stop/restart command or session. For a remote server, keep localhost binding and give an SSH tunnel, such as `ssh -L 8000:127.0.0.1:8000 user@server`; adjust local and server ports as needed. The browser uses the tunnel's local port. State any remaining user action, such as sign-in.
+   这些检查不发送模型请求，但上游 CLI 可能生成安装或会话元数据；`ready` 只表示本机配置检查通过，不表示模型调用或实验成功。检查失败或仍需登录、配置时如实说明。
 
-   告诉用户实际本地 URL、安装目录、已检查的版本和结果，以及停止/重启命令或会话。服务器部署仍保持本机监听，提供 SSH 转发，例如 `ssh -L 8000:127.0.0.1:8000 user@server`，按需调整本地与服务器端口；浏览器访问转发的本地端口。明确尚需用户完成的操作，例如登录。
+5. **Hand over / 交付**
+
+   Give the actual URL, install directory, chosen runtime/version, verification results, and stop/restart instructions. Explain that agent/model settings are selected when creating a project; later changes apply to the next round. For a remote server, provide an SSH tunnel such as `ssh -L 8000:127.0.0.1:8000 user@server`, adjusting both ports as needed; the browser uses the tunnel's local port.
+
+   告诉用户实际 URL、安装目录、所选 agent 和版本、检查结果及停止/重启方式。新建项目时选择 agent 和模型，后续修改在下一轮生效。服务器使用 SSH 转发，例如 `ssh -L 8000:127.0.0.1:8000 user@server`，按需调整两端端口，浏览器访问本地转发端口。

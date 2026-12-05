@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import hashlib
 import json
 import re
@@ -9,6 +10,7 @@ import time
 from pathlib import Path
 
 from .store import Store, atomic_text, now, uid
+from .runtime import RuntimeManager, default_runtime
 
 
 def object_schema(properties: dict) -> dict:
@@ -46,9 +48,10 @@ class PlanChanged(Exception):
 
 
 class Engine:
-    def __init__(self, store: Store, runner):
+    def __init__(self, store: Store, runner=None, runtimes=None):
         self.store = store
         self.runner = runner
+        self.runtimes = runtimes or RuntimeManager(runner)
         self.tasks: dict[str, asyncio.Task] = {}
         self.cancels: dict[str, asyncio.Event] = {}
         self.slots = asyncio.Semaphore(2)
@@ -64,6 +67,8 @@ class Engine:
         p = self.store.get(project_id, "project")
         if p["is_demo"]:
             return
+        if p.get("batch_runtime") is None:
+            self.snapshot_runtime(project_id)
         self.cancels[project_id] = asyncio.Event()
         self.store.update(project_id, status="running", pause_requested=False)
         task = asyncio.create_task(self.drive(project_id))
@@ -104,7 +109,13 @@ class Engine:
         p = self.store.get(project_id, "project")
         self.store.update(project_id, budget_used_steps=0, run_seconds=0,
                           round_number=p.get("round_number", 0) + 1)
+        self.snapshot_runtime(project_id)
         self.store.event(project_id, "budget", self.store.text(project_id, "用户新消息开启新的有界批次：最多{steps}次调用、{minutes}分钟累计执行；历史账本保留", steps=p["max_steps"], minutes=p["max_minutes"]))
+
+    def snapshot_runtime(self, project_id: str) -> None:
+        preference = deepcopy(self.store.get(project_id, "project").get("runtime") or default_runtime())
+        self.store.update(project_id, batch_runtime=preference, batch_requested_runtime=preference,
+                          batch_runtime_resolved=False)
 
     def begin_message(self, project_id: str, content: str) -> None:
         p = self.store.get(project_id, "project")
@@ -167,7 +178,7 @@ class Engine:
 
     def context(self, pid: str) -> str:
         p = self.store.get(pid, "project")
-        data = {"project": {k: p[k] for k in ["id", "goal", "mode", "language", "plan_version", "max_steps", "max_minutes", "budget_used_steps", "run_seconds"]},
+        data = {"project": {k: p[k] for k in ["id", "goal", "mode", "language", "runtime", "batch_runtime", "plan_version", "max_steps", "max_minutes", "budget_used_steps", "run_seconds"]},
                 "references": self.store.list("reference", pid), "recent_runs": self.store.list("run", pid)[-10:],
                 "artifacts": self.store.list("artifact", pid)[-16:],
                 "recent_messages": self.store.list("message", pid)[-10:],
@@ -201,6 +212,8 @@ class Engine:
 
     async def run(self, pid: str, role: str, stage: str, instructions: str, schema: dict) -> tuple[dict, dict]:
         p = self.store.get(pid, "project")
+        execution = deepcopy(p.get("batch_runtime") or p.get("runtime") or default_runtime())
+        requested = deepcopy(p.get("batch_requested_runtime") or execution)
         if p["budget_used_steps"] >= p["max_steps"]:
             raise RuntimeError(self.store.text(pid, "已达到本批次 agent 调用上限。已有产物保留；在聊天中明确下一步可启动新的有界批次。"))
         remaining = p["max_minutes"] * 60 - p.get("run_seconds", 0)
@@ -209,6 +222,7 @@ class Engine:
         run = {"id": uid("run"), "project_id": pid, "role": role, "stage": stage,
                "status": "running", "summary": "", "created_at": now(), "finished_at": None,
                "thread_id": None, "error": None, "plan_version": p["plan_version"], "language": p["language"],
+               "requested_runtime": requested, "resolved_runtime": None,
                "source_ids": [r["id"] for r in self.store.list("reference", pid)], "is_demo": False}
         self.store.put("run", run)
         self.store.update(pid, current_stage=stage, budget_used_steps=p["budget_used_steps"] + 1,
@@ -217,6 +231,10 @@ class Engine:
         self.store.message(pid, "assistant", self.store.text(pid, {"lead": "主助手正在整理资料与下一步。", "reviewer": "复核助手正在独立检查本轮证据。", "worker": "工作助手开始执行本轮有界实验。"}[role]), agent_role=role, run_id=run["id"])
         start = time.monotonic()
         try:
+            if not p.get("batch_runtime_resolved"):
+                execution = await self.runtimes.resolve(execution)
+                self.store.update(pid, batch_runtime=execution, batch_runtime_resolved=True)
+            run_runner = self.runtimes.create(execution)
             cwd = self.workspace(pid, run["id"], role)
             reconnecting = False
             async def on_event(event: dict):
@@ -230,6 +248,18 @@ class Engine:
                     self.store.event(pid, event["type"], str(event.get("message", event.get("type"))), run_id=run["id"])
                 if event.get("thread_id"):
                     self.store.update(run["id"], thread_id=event["thread_id"])
+                if event.get("type") == "started":
+                    payload = event.get("payload") or {}
+                    reported = payload.get("resolved_runtime")
+                    if reported is None and payload.get("model") is not None:
+                        reported = {"model": payload.get("model"), "provider": payload.get("provider")}
+                    if reported is not None:
+                        actual = {"agent": execution["agent"], **{key: reported.get(key) for key in ("model", "provider", "effort")}}
+                        self.store.update(run["id"], resolved_runtime=actual)
+                        # Inherited defaults become concrete after the first runtime reports them.
+                        pinned = {key: (actual.get(key) if value is None and actual.get(key) is not None else value)
+                                  for key, value in execution.items()}
+                        self.store.update(pid, batch_runtime=pinned)
                 if event.get("type") == "retrying":
                     reconnecting = True
                     retry = event.get("payload", {}).get("retry", "")
@@ -242,11 +272,17 @@ class Engine:
             output_language = "English" if p["language"] == "en" else "中文"
             prompt = POLICY + f"\nOutput language: {p['language']}. All user-facing text (including response, titles, hypotheses, plans, summaries, issues and report content) must be in {output_language}. Do not translate existing source files or history.\n" + "读取 project_context.json 了解当前目标、真实来源和历史。\n" + instructions
             async with self.slots:
-                result = await asyncio.wait_for(self.runner.run(cwd=cwd, prompt=prompt, on_event=on_event,
+                result = await asyncio.wait_for(run_runner.run(cwd=cwd, prompt=prompt, on_event=on_event,
                     cancel_event=self.cancels[pid], role=role, output_schema=schema), timeout=min(remaining, 600))
             if self.cancels[pid].is_set():
                 raise asyncio.CancelledError()
+            actual = getattr(result, "resolved_runtime", None)
+            if actual is not None:
+                self.store.update(run["id"], resolved_runtime={"agent": execution["agent"],
+                                  **{key: actual.get(key) for key in ("model", "provider", "effort")}})
             if result.error:
+                if result.thread_id:
+                    self.store.update(run["id"], thread_id=result.thread_id)
                 raise RuntimeError(result.error)
             text = result.text.strip()
             try:

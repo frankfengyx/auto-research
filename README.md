@@ -2,59 +2,56 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A local, conversation-first research workspace powered by Codex. Discuss ideas in the center, organize research outputs on the left, and inspect sources and evidence on the right.
+A local, conversation-first research workspace. Discuss ideas in the center, organize research outputs on the left, and inspect sources and evidence on the right.
 
-**Early preview:** for trying small, bounded research tasks on your own machine.
+**Early preview:** for small, bounded research tasks on your own machine. Choose **Codex, Qwen Code, Kimi Code, or WorkBuddy** as the agent.
 
 ## Install with Codex
 
-Give Codex this prompt:
+Give Codex this prompt, filling in your preferred research agent:
 
 ```text
-Install and start Auto Research from https://github.com/frankfengyx/auto-research on this machine. Follow docs/INSTALL_WITH_CODEX.md, preserve my existing files and tool configuration, verify the running UI and health endpoints, and give me the local URL. Leave any Codex sign-in to me.
+Install and start Auto Research from https://github.com/frankfengyx/auto-research on this machine. Use [Codex / Qwen Code / Kimi Code / WorkBuddy] as my research agent; install only the selected agent if needed. Follow docs/INSTALL_WITH_CODEX.md, preserve my existing files and tool configuration, verify the UI and health endpoints, and give me the local URL. Leave account sign-in to me.
 ```
 
-Codex can handle setup and startup using [the installation guide](docs/INSTALL_WITH_CODEX.md). Sign-in or a system permission may still need your action.
+Codex handles installation using [this guide](docs/INSTALL_WITH_CODEX.md); the research agent can be any of the four above. Account sign-in remains yours.
 
 ## Quick start
 
-Requirements: Python **3.11+**, Node.js **20+**, and a Codex account. macOS has been tested; Linux is a trial target. Native Windows is not supported by the launch scripts.
+Requirements: Python **3.11+**, npm, and one supported CLI with an account configured locally. **Node.js 22.19+ is recommended** for all four choices; the UI alone requires Node.js 20+. macOS has been tested; Linux is a trial target. Native Windows is not supported by the launch scripts.
 
-Clone or download this repository, open its folder in a terminal, then run:
+1. Install and sign in to **one** agent using [the runtime guide](docs/RUNTIMES.md). Existing installations can be reused.
+2. Clone or download this repository, open its folder in a terminal, and run:
 
-```bash
-npm install -g @openai/codex@0.174.0
-codex login
-./scripts/setup.sh
-./scripts/start.sh
-```
+   ```bash
+   ./scripts/setup.sh
+   ./scripts/start.sh
+   ```
 
-If Codex is already installed and signed in, skip the first two commands. Version `0.174.0` is the public compatibility target; use `codex --version` to check yours.
-
-Open **http://127.0.0.1:8000**. Create a project, add references, and describe your task. Use the top-left **中文 / EN** button to change the interface language. The demo is optional and never calls a model.
+3. Open **http://127.0.0.1:8000**. Create a project, select an agent and model, add references, and describe your task. Use **中文 / EN** to change the interface language. The optional demo never calls a model.
 
 ## What you can try
 
-- Planning, small local experiments, independent review, and evidence-linked reports in separate Codex sessions.
+- Planning, small local experiments, independent review, and evidence-linked reports in separate agent sessions.
 - Collaborative decisions or autonomous progress within a time and step budget.
+- Agent and model settings saved per project. Changes during a run apply to the **next round**; run history records the model actually reported by the agent.
 - Pause, cancel, and return to the same project with its records preserved.
 
-For a tiny no-GPU example, upload `examples/context-selection/benchmark.py` and follow [the sample prompt](examples/context-selection/quickstart.txt). It is a synthetic workflow check, not a real research benchmark. Real tasks use your Codex allowance.
+Model choices come from the selected CLI's detected configuration or model catalog. Reasoning effort appears only where supported. Qwen Code currently uses local/uploaded materials without WebSearch. You do not need to install every agent or configure a separate application API key.
+
+For a tiny no-GPU example, upload `examples/context-selection/benchmark.py` and follow [the sample prompt](examples/context-selection/quickstart.txt). It is a synthetic workflow check, not a research benchmark. Real tasks use the selected agent's account allowance. The three new agent integrations have no real-account model-call validation yet.
 
 ## Configuration
 
-No application API key setup is required; the app uses your local Codex login.
+The default budget is 20 minutes and 8 agent steps per request batch. Local data stays in `data/`, which is excluded from the source release.
 
 | Optional environment variable | Purpose |
 |---|---|
-| `AUTORESEARCH_CODEX_BIN` | Codex executable if it is not on your PATH |
-| `AUTORESEARCH_MODEL` | Override the model configured in Codex |
-| `AUTORESEARCH_REASONING_EFFORT` | Reasoning effort; default `medium` |
 | `AUTORESEARCH_DATA_DIR` | Data directory; default `./data` |
 | `AUTORESEARCH_PORT` | Server port; default `8000` |
 
-The default budget is 20 minutes and 8 agent steps per request batch. Local data stays in `data/`, which is excluded from the source release. The service listens on localhost; for a server, use `ssh -L 8000:127.0.0.1:8000 user@server`.
+For CLI paths, supported versions, and local execution requirements, see [Runtime setup](docs/RUNTIMES.md).
 
-This preview is single-user and does not manage detached training jobs, GPU clusters, or cross-project memory. Restarting the app preserves research records but does not resume a training process automatically.
+The service listens on localhost; for a server, use `ssh -L 8000:127.0.0.1:8000 user@server`. This preview is single-user and does not manage detached training jobs, GPU clusters, or cross-project memory. Restarting preserves research records but does not resume a training process automatically.
 
 [Development and tests](docs/DEVELOPMENT.md) · [MIT license](LICENSE)

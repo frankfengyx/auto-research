@@ -48,6 +48,7 @@ class RunnerResult:
     thread_id: str | None = None
     error: str | None = None
     turn_id: str | None = None
+    resolved_runtime: dict | None = None
 
 
 class _TransportError(RuntimeError):
@@ -226,16 +227,22 @@ class _AppServer:
 class CodexRunner:
     def __init__(self, binary: str | None = None, timeout_seconds: float = 900,
                  model: str | None = None, request_timeout: float = 30,
-                 interrupt_grace_seconds: float = 3, reasoning_effort: str | None = None):
+                 interrupt_grace_seconds: float = 3, reasoning_effort: str | None = None,
+                 runtime: dict | None = None):
         self.binary = binary or os.environ.get("AUTORESEARCH_CODEX_BIN") or shutil.which("codex")
         self.timeout_seconds = timeout_seconds
         self.model = model or os.environ.get("AUTORESEARCH_MODEL")
         self.reasoning_effort = reasoning_effort or os.environ.get("AUTORESEARCH_REASONING_EFFORT", "medium")
+        self.provider = None
+        if runtime is not None:
+            self.model = runtime.get("model")
+            self.provider = runtime.get("provider")
+            self.reasoning_effort = runtime.get("effort")
         self.request_timeout = request_timeout
         self.interrupt_grace_seconds = interrupt_grace_seconds
         if min(timeout_seconds, request_timeout, interrupt_grace_seconds) <= 0:
             raise ValueError("Runner time limits must be positive")
-        if self.reasoning_effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if self.reasoning_effort not in {None, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
             raise ValueError("Unsupported Codex reasoning effort")
 
     async def status(self) -> dict:
@@ -244,6 +251,9 @@ class CodexRunner:
                   "transport": "app-server", "model": self.model,
                   "reasoning_effort": self.reasoning_effort,
                   "model_verified": False, "readiness_scope": "local_cli_and_login"}
+        result.update(default_model=None, default_provider=None, default_effort=None, models=[],
+                      capabilities={"model_listing": True, "effort": True, "structured_output": True,
+                                    "read_only": True, "workspace_write": True, "cancel": True, "web": True})
         if not self.binary:
             result["error"] = "Codex CLI was not found. Install Codex and sign in locally."
             return result
@@ -268,6 +278,33 @@ class CodexRunner:
                                   auth_type=(account.get("account") or {}).get("type"))
                     if not ready:
                         result["error"] = "Codex is installed but needs local sign-in (codex login)."
+                    try:
+                        resolved = await server.request("config/read", {"includeLayers": False})
+                        config = resolved.get("config") or {}
+                        provider = self.provider or config.get("model_provider")
+                        result.update(default_model=self.model or os.environ.get("AUTORESEARCH_MODEL") or config.get("model"),
+                                      default_provider=provider,
+                                      default_effort=self.reasoning_effort or os.environ.get("AUTORESEARCH_REASONING_EFFORT") or config.get("model_reasoning_effort"),
+                                      providers=list(config.get("model_providers") or {}))
+                        if provider and provider not in result["providers"]:
+                            result["providers"].append(provider)
+                        cursor = None
+                        for _ in range(10):
+                            params = {"limit": 100, "includeHidden": False}
+                            if cursor:
+                                params["cursor"] = cursor
+                            page = await server.request("model/list", params)
+                            for item in page.get("data", []):
+                                result["models"].append({"id": item.get("model") or item["id"],
+                                    "name": item.get("displayName") or item["id"], "provider": provider,
+                                    "efforts": [e["reasoningEffort"] for e in item.get("supportedReasoningEfforts", [])],
+                                    "default_effort": item.get("defaultReasoningEffort"),
+                                    "recommended": bool(item.get("isDefault"))})
+                            cursor = page.get("nextCursor")
+                            if not cursor:
+                                break
+                    except (OSError, _TransportError, KeyError, TypeError) as exc:
+                        result["catalog_error"] = str(exc)
                 finally:
                     await server.close()
         except (OSError, _TransportError, asyncio.TimeoutError) as exc:
@@ -327,11 +364,12 @@ class CodexRunner:
                 "project_doc_max_bytes": 0,
                 "web_search": "live" if (allow_web if allow_web is not None else role != "worker") else "disabled",
                 "skills": {"include_instructions": False},
-                "model_reasoning_effort": self.reasoning_effort,
                 "features": {"apps": False, "multi_agent": False},
                 "mcp_servers": {name: {"enabled": False} for name in (config.get("mcp_servers") or {})},
                 "plugins": {name: {"enabled": False} for name in (config.get("plugins") or {})},
             }
+            if self.reasoning_effort is not None:
+                overrides["model_reasoning_effort"] = self.reasoning_effort
             writable = role == "worker"
             instructions = (
                 "You are the Auto Research " + role + ". Work only on the assigned task in " + str(cwd) + ". "
@@ -346,8 +384,17 @@ class CodexRunner:
                       "developerInstructions": instructions, "config": overrides}
             if self.model:
                 params["model"] = self.model
+            if self.provider:
+                params["modelProvider"] = self.provider
             started = await server.request("thread/start", params)
             result.thread_id = started["thread"]["id"]
+            if self.model and started.get("model") and self.model != started["model"]:
+                raise _TransportError("Codex selected a different model than requested; the turn was not started")
+            if self.provider and started.get("modelProvider") and self.provider != started["modelProvider"]:
+                raise _TransportError("Codex selected a different provider than requested; the turn was not started")
+            result.resolved_runtime = {"agent": "codex", "model": started.get("model"),
+                                       "provider": started.get("modelProvider"),
+                                       "effort": started.get("reasoningEffort")}
             # Apply the full policy again at turn start: no inherited extra roots,
             # temp directory writes or network permissions.
             policy = ({"type": "workspaceWrite", "writableRoots": [str(cwd)],
@@ -356,14 +403,16 @@ class CodexRunner:
                       {"type": "readOnly", "networkAccess": False})
             turn_params = {"threadId": result.thread_id, "cwd": str(cwd),
                            "approvalPolicy": "never", "sandboxPolicy": policy,
-                           "effort": self.reasoning_effort,
                            "input": [{"type": "text", "text": prompt, "text_elements": []}]}
+            if self.reasoning_effort is not None:
+                turn_params["effort"] = self.reasoning_effort
             if output_schema is not None:
                 turn_params["outputSchema"] = output_schema
             turn = await server.request("turn/start", turn_params)
             result.turn_id = turn["turn"]["id"]
             await emit("started", "runner/started", {
                 "model": started.get("model"), "reasoning_effort": self.reasoning_effort,
+                "resolved_runtime": result.resolved_runtime,
                 "web_search": overrides["web_search"],
                 # Global AGENTS.md can still be loaded by Codex; do not claim
                 # complete prompt isolation, or expose personal absolute paths.

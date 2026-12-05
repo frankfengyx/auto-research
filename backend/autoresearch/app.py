@@ -17,6 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .store import Store, atomic_text, now, uid
 from .workflow import Engine
 from .i18n import DEMO_PLAN_ZH, Language, request_language, translate
+from .runtime import RuntimeConfig, RuntimeManager
 
 
 class ProjectInput(BaseModel):
@@ -26,6 +27,7 @@ class ProjectInput(BaseModel):
     max_steps: int = Field(default=8, ge=1, le=30)
     max_minutes: int = Field(default=20, ge=1, le=120)
     language: Language = "zh"
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
 
 
 class MessageInput(BaseModel):
@@ -46,12 +48,10 @@ class ControlInput(BaseModel):
 
 
 def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
-    if runner is None:
-        from .runner import CodexRunner
-        runner = CodexRunner()
+    runtimes = RuntimeManager(runner)
     root = data_dir or Path(os.environ.get("AUTORESEARCH_DATA_DIR", str(Path(__file__).resolve().parents[2] / "data")))
     store = Store(Path(root))
-    engine = Engine(store, runner)
+    engine = Engine(store, runner, runtimes=runtimes)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -60,10 +60,11 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
         yield
         await engine.shutdown()
 
-    app = FastAPI(title="Auto Research", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Auto Research", version="0.2.0", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
     app.state.store = store
     app.state.engine = engine
+    app.state.runtimes = runtimes
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
@@ -104,6 +105,8 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
             raise HTTPException(422, "项目名称不能为空")
         p = store.put("project", {"id": uid("proj"), "name": payload.name.strip(), "goal": payload.goal,
             "mode": payload.mode, "language": payload.language, "status": "idle", "current_stage": "intake", "created_at": now(),
+            "runtime": payload.runtime.model_dump(), "batch_runtime": None,
+            "batch_requested_runtime": None, "batch_runtime_resolved": False,
             "plan_version": 1, "max_steps": payload.max_steps, "max_minutes": payload.max_minutes,
             "budget_used_steps": 0, "run_seconds": 0, "pause_requested": False, "pending_message": None,
             "total_run_count": 0, "total_run_seconds": 0, "round_number": 0,
@@ -116,17 +119,21 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": "0.1.0"}
+        return {"ok": True, "version": "0.2.0"}
 
     @app.get("/api/status")
     async def status():
         try:
-            codex = await runner.status()
+            codex = await runtimes.catalog("codex")
         except Exception as exc:
             codex = {"available": False, "error": str(exc)}
-        return {"codex": codex, "version": "0.1.0", "limits": {"project_concurrency": 1,
+        return {"codex": codex, "version": "0.2.0", "limits": {"project_concurrency": 1,
                 "global_concurrency": 2, "max_run_seconds": 600, "upload_mb": 20,
                 "external_background_jobs": False, "local_only": True}}
+
+    @app.get("/api/runtimes")
+    async def runtime_catalog(refresh: bool = False):
+        return {"runtimes": await runtimes.catalogs(refresh=refresh)}
 
     @app.get("/api/projects")
     async def projects():
@@ -135,6 +142,13 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
     @app.post("/api/projects", status_code=201)
     async def create_project(payload: ProjectInput):
         return make_project(payload)
+
+    @app.patch("/api/projects/{pid}/runtime")
+    async def project_runtime(pid: str, payload: RuntimeConfig):
+        project(pid)
+        updated = store.update(pid, runtime=payload.model_dump())
+        store.checkpoint(pid)
+        return updated
 
     @app.get("/api/projects/{pid}")
     async def detail(pid: str):
@@ -319,6 +333,7 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
         pid = p["id"]
         run = store.put("run", {"id": uid("run"), "project_id": pid, "role": "lead", "stage": "ideas", "status": "completed",
             "summary": store.text(pid, "演示：已准备候选与计划（未调用模型）"), "created_at": now(), "finished_at": now(),
+            "requested_runtime": None, "resolved_runtime": None,
             "thread_id": None, "plan_version": 1, "language": language, "is_demo": True, "source_ids": [], "error": None})
         engine.add_artifact(pid, run, "演示：候选方案比较", store.text(pid, DEMO_PLAN_ZH), kind="plan", is_demo=True, validation_status="demo_only")
         store.message(pid, "assistant", store.text(pid, "这是可检查的演示：左侧按阶段找产物，右侧查看内容，中央继续讨论。候选与复核均为预置示例，未读取你的资料、未调用Codex、未执行实验。"), agent_role="lead")
