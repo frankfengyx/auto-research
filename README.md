@@ -2,19 +2,19 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A local, conversation-first research workspace. Discuss ideas in the center, organize research outputs on the left, and inspect sources and evidence on the right.
+A local, conversation-first research workspace.
 
 **Early preview:** for small, bounded research tasks on your own machine. Choose **Codex, Qwen Code, Kimi Code, or WorkBuddy** as the agent.
 
-## Install with Codex
+## Install with your agent
 
-Give Codex this prompt, filling in your preferred research agent:
+Paste this prompt into the agent you already use: **Codex, Qwen Code, Kimi Code, or WorkBuddy**. Replace the bracketed choice with that agent's name:
 
 ```text
-Install and start Auto Research from https://github.com/frankfengyx/auto-research on this machine. Use [Codex / Qwen Code / Kimi Code / WorkBuddy] as my research agent; install only the selected agent if needed. Follow docs/INSTALL_WITH_CODEX.md, preserve my existing files and tool configuration, verify the UI and health endpoints, and give me the local URL. Leave account sign-in to me.
+Install and start Auto Research from https://github.com/frankfengyx/auto-research on this machine. I am using [Codex / Qwen Code / Kimi Code / WorkBuddy]; configure the same agent for research, reusing its CLI if available and installing it only if needed. Follow docs/INSTALL_WITH_AGENT.md, preserve my existing files and tool configuration, verify the UI and health endpoints, and give me the local URL. Leave account sign-in to me.
 ```
 
-Codex handles installation using [this guide](docs/INSTALL_WITH_CODEX.md); the research agent can be any of the four above. Account sign-in remains yours.
+Your agent follows [the installation guide](docs/INSTALL_WITH_AGENT.md) to set up and start the app. Complete any required account sign-in yourself. You can select another configured agent later in the app.
 
 ## Quick start
 

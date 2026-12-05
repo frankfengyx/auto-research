@@ -2,19 +2,19 @@
 
 [English](README.md) · 简体中文
 
-一个本地科研工作台：中央对话，左侧整理阶段产物，右侧查看资料和证据。
+一个本地科研工作台
 
 **早期试用版**，适合小规模、有明确边界的研究任务。支持选择 **Codex、Qwen Code、Kimi Code 或 WorkBuddy**。
 
-## 让 Codex 帮我安装
+## 让你使用的 Agent 帮忙安装
 
-把下面这句话发给 Codex，填入你想用的研究 agent：
+在你正在使用的 **Codex、Qwen Code、Kimi Code 或 WorkBuddy** 对话窗口中粘贴下面的提示词，将方括号替换为该 agent 的名称：
 
 ```text
-请在这台机器安装并启动 Auto Research：https://github.com/frankfengyx/auto-research。我选用 [Codex / Qwen Code / Kimi Code / WorkBuddy] 作为研究 agent，只在需要时安装所选的一家。按 docs/INSTALL_WITH_CODEX.md 操作，保留已有文件和工具配置，验证网页及健康接口实际可用，最后告诉我本地访问地址。账号登录由我本人完成。
+请在这台机器安装并启动 Auto Research：https://github.com/frankfengyx/auto-research。我正在使用 [Codex / Qwen Code / Kimi Code / WorkBuddy]，请将同一种 agent 配置为研究运行器，优先复用已有 CLI，仅在缺少时安装。按 docs/INSTALL_WITH_AGENT.md 操作，保留已有文件和工具配置，验证网页及健康接口实际可用，最后告诉我本地访问地址。账号登录由我本人完成。
 ```
 
-Codex 按[安装指引](docs/INSTALL_WITH_CODEX.md)处理配置和启动；研究时可以使用上述任一 agent。账号登录由你本人完成。
+你使用的 agent 会按[安装指引](docs/INSTALL_WITH_AGENT.md)完成配置和启动，需要登录时由你本人操作。之后也可以在应用中切换到其他已配置的 agent。
 
 ## 开始使用
 
