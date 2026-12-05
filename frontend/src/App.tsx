@@ -3,10 +3,11 @@ import type { CSSProperties, FormEvent, KeyboardEvent, PointerEvent } from 'reac
 import { ArrowDown, Send, BookOpen, CheckCheck, ChevronDown, ChevronRight, Circle, CircleCheck, FileCode2, FileImage, FileSpreadsheet, FileText, FlaskConical, FolderClosed, House, Layers3, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, Paperclip, Pause, Play, Plus, Sparkles, Square, X } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { getDetail, getProjects, getStatus, jsonPost, request } from './api'
+import { getDetail, getProjects, getRuntimes, jsonPost, request, saveRuntime } from './api'
+import { DEFAULT_RUNTIME, ProjectRuntime, RunHistory, RuntimeFields, runtimeName, runtimeStatusKey } from './RuntimeControls'
 import { formatUiMessage, getStoredLocale, UiError, useI18n } from './i18n'
 import type { Locale, Translator, TranslationKey, UiMessage } from './i18n'
-import type { Artifact, Decision, Project, ProjectDetail, Reference, Status } from './types'
+import type { Artifact, Decision, Project, ProjectDetail, Reference, RuntimeConfig, RuntimeInfo } from './types'
 
 const STAGES = [
   { id: 'intake', labelKey: 'stage.intake' as const, icon: BookOpen, aliases: ['intake', 'references', 'reference', 'scout', 'research', 'materials'] },
@@ -52,7 +53,7 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [projectId, setProjectId] = useState<string | null>(null)
   const [detail, setDetail] = useState<ProjectDetail | null>(null)
-  const [status, setStatus] = useState<Status | null>(null)
+  const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [connected, setConnected] = useState(true)
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 760)
@@ -76,10 +77,10 @@ export default function App() {
   const currentState = project?.status || 'idle'
   const liveRuns = (detail?.runs || []).filter(run => ['running', 'queued', 'pending'].includes(run.status))
   const pendingDecisions = (detail?.decisions || []).filter(decision => ['pending', 'open', 'waiting'].includes(decision.status))
-  const codexInfo = status?.codex as { installed?: boolean; available?: boolean; ready?: boolean; logged_in?: boolean } | undefined
-  const codexReady = codexInfo?.ready === true
-  const codexHintKey: TranslationKey = !connected ? 'connection.offlineHint' : codexReady ? 'connection.readyHint' : codexInfo?.available ? 'connection.signInHint' : 'connection.unavailableHint'
-  const codexHint = t(codexHintKey)
+  const selectedRuntime = project?.runtime || DEFAULT_RUNTIME
+  const runtimeInfo = runtimes.find(item => item.id === selectedRuntime.agent)
+  const runtimeReady = runtimeInfo?.ready === true
+  const runtimeHint: UiMessage = !connected ? { key: 'connection.offlineHint' } : runtimeReady ? { key: 'runtime.operation', params: { agent: runtimeName(selectedRuntime, runtimes), status: { key: 'runtime.ready' } } } : { key: 'runtime.unavailable', params: { agent: runtimeName(selectedRuntime, runtimes) } }
   const openArtifact = (artifact: Artifact) => { setSelectedReference(null); setSelectedArtifact(artifact) }
   const closeViewer = () => { setSelectedArtifact(null); setSelectedReference(null) }
   const openEvidence = (kind: EvidenceKind, id: string) => {
@@ -104,7 +105,7 @@ export default function App() {
     setNotice({ key: 'evidence.notFound', params: { kind: { key: kind === 'artifact' ? 'evidence.artifact' : 'evidence.reference' }, id: id || { key: 'evidence.missingId' } } })
   }
 
-  const refreshStatus = async () => { setBusy('status'); try { const next = await getStatus(); setStatus(next); setNotice(null); setConnected(true) } catch (error) { setNotice(errorText(error, t)) } finally { setBusy(null) } }
+  const refreshStatus = async () => { setBusy('status'); try { const next = await getRuntimes(true); setRuntimes(next.runtimes); setNotice(null); setConnected(true) } catch (error) { setNotice(errorText(error, t)) } finally { setBusy(null) } }
 
 
   const selectProject = useCallback((id: string) => {
@@ -139,12 +140,12 @@ export default function App() {
 
   useEffect(() => {
     let alive = true
-    Promise.all([getProjects(), getStatus()]).then(([list, system]) => {
+    getProjects().then(list => {
       if (!alive) return
       setProjects(list)
-      setStatus(system)
       setLoading(false)
     }).catch(error => { if (alive) { setConnected(false); setNotice(errorText(error, t)); setLoading(false) } })
+    getRuntimes().then(result => { if (alive) setRuntimes(result.runtimes) }).catch(() => { if (alive) setNotice({ key: 'runtime.loadError' }) })
     return () => { alive = false }
   }, [])
 
@@ -181,7 +182,7 @@ export default function App() {
   const sendMessage = async () => {
     const text = draft.trim()
     if (!projectId || !text || busy) return
-    if (!isDemo && !codexReady) { setNotice({ key: codexHintKey }); return }
+    if (!isDemo && !runtimeReady) { setNotice(runtimeHint); return }
     const id = projectId
     setBusy('send'); setNotice(null)
     try {
@@ -217,12 +218,27 @@ export default function App() {
       await refresh(projectId)
     } catch (error) { setNotice(errorText(error, t)) } finally { setBusy(null); if (uploadRef.current) uploadRef.current.value = '' }
   }
-  const createProject = async (name: string, goal: string, mode: 'collaborative' | 'autonomous') => {
+  const createProject = async (name: string, goal: string, mode: 'collaborative' | 'autonomous', runtime: RuntimeConfig) => {
     setBusy('create'); setNotice(null)
     try {
-      const created = await jsonPost<Project>('/api/projects', { name, goal, mode, max_steps: 8, max_minutes: 20, language: locale })
+      const created = await jsonPost<Project>('/api/projects', { name, goal, mode, runtime, max_steps: 8, max_minutes: 20, language: locale })
       setProjects(previous => [created, ...previous]); setNewProjectOpen(false); selectProject(created.id)
     } catch (error) { setNotice(errorText(error, t)); throw error } finally { setBusy(null) }
+  }
+  const updateRuntime = async (runtime: RuntimeConfig): Promise<boolean> => {
+    if (!projectId || busy) return false
+    const id = projectId
+    setBusy('runtime'); setNotice(null)
+    try {
+      const updated = await saveRuntime(id, runtime)
+      setProjects(previous => previous.map(item => item.id === id ? updated : item))
+      if (activeId.current === id) {
+        setDetail(previous => previous ? { ...previous, project: updated } : previous)
+        setNotice({ key: 'runtime.saved' })
+      }
+      await refresh(id)
+      return true
+    } catch (error) { setNotice(errorText(error, t)); return false } finally { setBusy(null) }
   }
   const launchDemo = async () => {
     setBusy('demo'); setNotice(null)
@@ -260,7 +276,7 @@ export default function App() {
             return <div key={stage.id} className={`stage-group ${current ? 'current' : ''}`}><button className="stage-toggle" onClick={() => toggleStage(stage.id)} aria-expanded={expanded}><span className="stage-chevron">{expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span><stage.icon size={15} /><span>{t(stage.labelKey)}</span>{current && currentState === 'running' ? <span className="stage-live-dot" /> : <span className="stage-count">{stageArtifacts.length + refs.length || ''}</span>}</button>{expanded && <div className="stage-children">{refs.map(reference => <button className={`reference-item ${selectedReference?.id === reference.id ? 'selected' : ''}`} key={reference.id} title={reference.name || reference.filename} onClick={() => { setSelectedArtifact(null); setSelectedReference(reference) }}><Paperclip size={13} /><span>{reference.name || reference.filename || t('reference.untitled')}</span><span className="reference-tag">{t('sidebar.original')}</span></button>)}{stageArtifacts.map(artifact => <button key={artifact.id} className={`artifact-item ${selectedArtifact?.id === artifact.id ? 'selected' : ''}`} onClick={() => openArtifact(artifact)} title={titleOf(artifact, t)}><ArtifactIcon artifact={artifact} size={13} /><span>{titleOf(artifact, t)}</span>{artifact.version && artifact.version > 1 ? <span className="artifact-version">v{artifact.version}</span> : null}</button>)}{stage.id === 'intake' && <button className="add-reference-button" disabled={!projectId || !!busy} onClick={() => uploadRef.current?.click()}><Plus size={13} />{t('sidebar.addReferences')}</button>}{!stageArtifacts.length && !refs.length && stage.id !== 'intake' && <p className="stage-empty">{t('sidebar.stageEmpty')}</p>}</div>}</div>
           })}</div>
         </> : <div className="home-sidebar-projects"><div className="sidebar-section-title">{t('sidebar.projects')}</div>{realProjects.length ? realProjects.map(item => <button key={item.id} onClick={() => selectProject(item.id)} title={item.name}><FolderClosed size={15} /><span>{item.name}</span></button>) : <p>{t('sidebar.noProjects')}</p>}</div>}</nav>
-        <div className="sidebar-bottom"><button className="demo-entry" onClick={() => void launchDemo()} disabled={!!busy}><Play size={14} /><span>{t('demo.entry')}</span>{busy === 'demo' && <LoaderCircle className="spin" size={13} />}</button><button className="connection-status" title={codexHint} onClick={() => setNotice({ key: codexHintKey })}><span className={`status-dot ${connected && codexReady ? 'green' : ''}`} /><span>{!connected ? t('connection.offline') : codexReady ? t('connection.signedIn') : codexInfo?.available ? t('connection.signInNeeded') : t('connection.unavailable')}</span><span className="prototype-label">{t('app.prototype')}</span></button></div>
+        <div className="sidebar-bottom"><button className="demo-entry" onClick={() => void launchDemo()} disabled={!!busy}><Play size={14} /><span>{t('demo.entry')}</span>{busy === 'demo' && <LoaderCircle className="spin" size={13} />}</button><button className="connection-status" title={formatUiMessage(runtimeHint, t)} onClick={() => setNotice(runtimeHint)}><span className={`status-dot ${connected && runtimeReady ? 'green' : ''}`} /><span>{!connected ? t('connection.offline') : t('runtime.operation', { agent: runtimeName(selectedRuntime, runtimes), status: t(runtimeStatusKey(runtimeInfo)) })}</span><span className="prototype-label">{t('app.prototype')}</span></button></div>
       </> : <div className="collapsed-actions"><button className="icon-button" title={t('app.backHome')} aria-label={t('app.backHome')} onClick={goHome}><House size={19} /></button><button className="icon-button" title={t('sidebar.new')} aria-label={t('sidebar.new')} onClick={() => setNewProjectOpen(true)}><Plus size={19} /></button><button className="icon-button" title={t('sidebar.expandDirectory')} aria-label={t('sidebar.expandDirectory')} onClick={() => setSidebarOpen(true)}><FolderClosed size={18} /></button></div>}
     </aside>
 
@@ -273,19 +289,20 @@ export default function App() {
             <div className="conversation-start"><span className="session-line" /><span>{t('chat.conversation')}</span><span className="session-line" /></div>
             {detail.messages.map(message => message.role === 'system' ? <div key={message.id} className="system-message"><Circle size={9} /><span>{message.content}</span></div> : <article key={message.id} className={`message message-${message.role}`}><div className="message-meta">{message.role === 'user' ? <><span>{t('role.you')}</span><time>{timeOf(message.created_at, locale)}</time></> : <><div className={`agent-symbol ${message.agent_role === 'reviewer' ? 'reviewer' : ''}`}>{message.agent_role === 'reviewer' ? <CheckCheck size={13} /> : <Sparkles size={13} />}</div><span>{t(ROLE_LABELS[message.agent_role || 'lead'] || 'role.lead')}</span><time>{timeOf(message.created_at, locale)}</time></>}</div><div className="message-body"><Markdown>{message.content}</Markdown></div></article>)}
           </>}
+          {detail && <RunHistory runs={detail.runs} runtimes={runtimes} />}
           {pendingDecisions.map(decision => <DecisionCard key={decision.id} decision={decision} busy={!!busy} onChoose={option => void decide(decision, option)} />)}
           {!!detail?.artifacts.length && <div className="recent-artifacts"><span className="recent-artifacts-label">{t('chat.recentArtifacts')}</span>{detail.artifacts.slice(-3).map(artifact => <button key={artifact.id} onClick={() => openArtifact(artifact)}><ArtifactIcon artifact={artifact} /><span>{titleOf(artifact, t)}</span></button>)}</div>}
           {liveRuns.length > 0 && currentState === 'running' && <div className="working-indicator" role="status"><div className="working-dots"><i /><i /><i /></div><span>{t('chat.working', { role: t(ROLE_LABELS[liveRuns[0].agent_role || liveRuns[0].role || 'lead'] || 'role.lead') })}</span>{liveRuns[0].summary && <small>{liveRuns[0].summary}</small>}</div>}
           {['paused', 'interrupted', 'cancelled', 'failed'].includes(currentState) && <div className="run-state-note"><span>{currentState === 'paused' ? t('chat.pausedNote') : currentState === 'interrupted' ? t('chat.interruptedNote') : currentState === 'cancelled' ? t('chat.cancelledNote') : t('chat.failedNote')}</span>{['paused', 'interrupted'].includes(currentState) && <button className="text-button" disabled={!!busy} onClick={() => void control('resume')}>{t('chat.resumeResearch')}</button>}</div>}
         </div>
       </div>
-      <div className="composer-area">{showScrollDown && <button className="scroll-down" title={t('chat.latest')} aria-label={t('chat.latest')} onClick={scrollBottom}><ArrowDown size={16} /></button>}{notice && <div className="notice" role="alert"><span>{formatUiMessage(notice, t)}</span>{!codexReady && <button className="status-recheck" disabled={!!busy} onClick={() => void refreshStatus()}>{t('connection.recheck')}</button>}<button className="icon-button" title={t('chat.dismiss')} aria-label={t('chat.dismiss')} onClick={() => setNotice(null)}><X size={14} /></button></div>}
-        {projectId && <><div className={`composer ${!project ? 'inactive' : ''}`}><textarea ref={textareaRef} value={draft} onChange={e => updateDraft(e.target.value)} onKeyDown={handleKeyDown} disabled={!project || busy === 'send'} placeholder={!project ? t('chat.placeholderHome') : isDemo ? t('chat.placeholderDemo') : t('chat.placeholder')} aria-label={t('chat.messageLabel')} rows={2} /><div className="composer-toolbar"><div className="composer-tools"><button className="icon-button" onClick={() => uploadRef.current?.click()} disabled={!project || !!busy} title={t('sidebar.addReferences')} aria-label={t('sidebar.addReferences')}>{busy === 'upload' ? <LoaderCircle size={18} className="spin" /> : <Paperclip size={18} />}</button><span className="mode-label"><span className="mode-dot" />{project?.mode === 'autonomous' ? t('chat.autonomous') : t('chat.collaborative')}</span></div><div className="run-controls">{currentState === 'running' && <button className="control-button" onClick={() => void control('pause')} disabled={!!busy} title={t('chat.pauseHint')}><Pause size={13} />{t('chat.pause')}</button>}{['paused', 'interrupted'].includes(currentState) && <button className="control-button" onClick={() => void control('resume')} disabled={!!busy}><Play size={13} />{t('chat.resume')}</button>}{['running', 'paused', 'waiting_decision'].includes(currentState) && <button className="icon-button stop-button" onClick={() => void control('cancel')} disabled={!!busy} aria-label={t('chat.cancel')} title={t('chat.cancel')}><Square size={13} /></button>}<button className="send-button" aria-label={t('chat.send')} title={t('chat.send')} disabled={!project || !draft.trim() || !!busy} onClick={() => void sendMessage()}>{busy === 'send' ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}</button></div></div></div><div className="composer-footnote"><span>{isDemo ? t('demo.noCodex') : t('chat.evidenceHint')}</span><span>{t('chat.keyboardHint')}</span></div></>}
+      <div className="composer-area">{showScrollDown && <button className="scroll-down" title={t('chat.latest')} aria-label={t('chat.latest')} onClick={scrollBottom}><ArrowDown size={16} /></button>}{notice && <div className="notice" role="alert"><span>{formatUiMessage(notice, t)}</span>{!runtimeReady && <button className="status-recheck" disabled={!!busy} onClick={() => void refreshStatus()}>{t('connection.recheck')}</button>}<button className="icon-button" title={t('chat.dismiss')} aria-label={t('chat.dismiss')} onClick={() => setNotice(null)}><X size={14} /></button></div>}
+        {projectId && <>{project && !isDemo && <ProjectRuntime key={project.id} value={selectedRuntime} batch={project.batch_runtime} runtimes={runtimes} busy={!!busy} onSave={updateRuntime} onRefresh={() => void refreshStatus()} />}<div className={`composer ${!project ? 'inactive' : ''}`}><textarea ref={textareaRef} value={draft} onChange={e => updateDraft(e.target.value)} onKeyDown={handleKeyDown} disabled={!project || busy === 'send'} placeholder={!project ? t('chat.placeholderHome') : isDemo ? t('chat.placeholderDemo') : t('chat.placeholder')} aria-label={t('chat.messageLabel')} rows={2} /><div className="composer-toolbar"><div className="composer-tools"><button className="icon-button" onClick={() => uploadRef.current?.click()} disabled={!project || !!busy} title={t('sidebar.addReferences')} aria-label={t('sidebar.addReferences')}>{busy === 'upload' ? <LoaderCircle size={18} className="spin" /> : <Paperclip size={18} />}</button><span className="mode-label"><span className="mode-dot" />{project?.mode === 'autonomous' ? t('chat.autonomous') : t('chat.collaborative')}</span></div><div className="run-controls">{currentState === 'running' && <button className="control-button" onClick={() => void control('pause')} disabled={!!busy} title={t('chat.pauseHint')}><Pause size={13} />{t('chat.pause')}</button>}{['paused', 'interrupted'].includes(currentState) && <button className="control-button" onClick={() => void control('resume')} disabled={!!busy}><Play size={13} />{t('chat.resume')}</button>}{['running', 'paused', 'waiting_decision'].includes(currentState) && <button className="icon-button stop-button" onClick={() => void control('cancel')} disabled={!!busy} aria-label={t('chat.cancel')} title={t('chat.cancel')}><Square size={13} /></button>}<button className="send-button" aria-label={t('chat.send')} title={t('chat.send')} disabled={!project || !draft.trim() || !!busy} onClick={() => void sendMessage()}>{busy === 'send' ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}</button></div></div></div><div className="composer-footnote"><span>{isDemo ? t('demo.noCodex') : t('chat.evidenceHint')}</span><span>{t('chat.keyboardHint')}</span></div></>}
       </div>
     </main>
     {(selectedArtifact || selectedReference) && projectId && <><div className="inspector-resize" role="separator" aria-label={t('viewer.resize')} aria-orientation="vertical" tabIndex={0} onPointerDown={beginResize} onKeyDown={event => { if (event.key === 'ArrowLeft') setInspectorWidth(w => Math.min(w + 30, window.innerWidth * .6)); if (event.key === 'ArrowRight') setInspectorWidth(w => Math.max(320, w - 30)) }} /><ArtifactViewer key={`${projectId}:${selectedArtifact?.id || selectedReference?.id}`} artifact={(selectedArtifact || selectedReference)!} source={selectedReference ? 'references' : 'artifacts'} projectId={projectId} onClose={closeViewer} /></>}
     <input ref={uploadRef} type="file" multiple className="visually-hidden" onChange={e => void uploadFiles(e.target.files)} aria-label={t('chat.upload')} />
-    {newProjectOpen && <NewProjectModal busy={busy === 'create'} onClose={() => setNewProjectOpen(false)} onCreate={createProject} />}
+    {newProjectOpen && <NewProjectModal runtimes={runtimes} busy={busy === 'create'} onClose={() => setNewProjectOpen(false)} onCreate={createProject} />}
   </div></EvidenceLinkContext.Provider>
 }
 
@@ -296,14 +313,15 @@ function DecisionCard({ decision, busy, onChoose }: { decision: Decision; busy: 
   return <section className="decision-card" aria-label={decision.title}><div className="decision-eyebrow"><span className="decision-icon">{full ? <FlaskConical size={14} /> : <Layers3 size={14} />}</span><span>{full ? t('decision.expand') : t('decision.direction')}</span><span className="waiting-tag">{t('decision.waiting')}</span></div><h3>{decision.title}</h3>{decision.description && <Markdown>{decision.description}</Markdown>}<div className="decision-options">{decision.options.map(option => <button key={option.id} className={`decision-option ${selected === option.id ? 'chosen' : ''}`} disabled={busy} onClick={() => setSelected(option.id)} aria-pressed={selected === option.id}><span className="radio-indicator">{selected === option.id && <span />}</span><span className="option-copy"><span className="option-title">{option.label}{option.recommended && <span className="recommended-tag">{t('decision.recommended')}</span>}</span>{option.description && <span className="option-description">{option.description}</span>}</span></button>)}</div><div className="decision-footer"><span>{t('decision.waitNote')}</span><button className="primary-button" disabled={!selected || busy} onClick={() => selected && onChoose(selected)}>{t('decision.confirm')}</button></div></section>
 }
 
-function NewProjectModal({ busy, onClose, onCreate }: { busy: boolean; onClose: () => void; onCreate: (name: string, goal: string, mode: 'collaborative' | 'autonomous') => Promise<void> }) {
+function NewProjectModal({ busy, runtimes, onClose, onCreate }: { busy: boolean; runtimes: RuntimeInfo[]; onClose: () => void; onCreate: (name: string, goal: string, mode: 'collaborative' | 'autonomous', runtime: RuntimeConfig) => Promise<void> }) {
   const { t } = useI18n()
   const dialog = useRef<HTMLDialogElement>(null)
   const [name, setName] = useState(''), [goal, setGoal] = useState(''), [error, setError] = useState<UiMessage>('')
   const [mode, setMode] = useState<'collaborative' | 'autonomous'>('collaborative')
+  const [runtime, setRuntime] = useState<RuntimeConfig>(DEFAULT_RUNTIME)
   useEffect(() => { dialog.current?.showModal() }, [])
-  const submit = async (event: FormEvent) => { event.preventDefault(); if (!name.trim() || busy) return; setError(''); try { await onCreate(name.trim(), goal.trim(), mode) } catch (e) { setError(errorText(e, t)) } }
-  return <dialog ref={dialog} className="project-dialog" onCancel={event => { if (busy) event.preventDefault(); else onClose() }} onClick={event => { if (event.target === event.currentTarget && !busy) onClose() }}><form onSubmit={submit}><div className="dialog-header"><div className="dialog-symbol"><FlaskConical size={20} /></div><button className="icon-button" type="button" onClick={onClose} disabled={busy} aria-label={t('project.close')}><X size={18} /></button></div><h2>{t('home.start')}</h2><p>{t('project.description')}</p><label htmlFor="project-name">{t('project.name')}</label><input id="project-name" autoFocus value={name} maxLength={100} onChange={e => setName(e.target.value)} placeholder={t('project.namePlaceholder')} required /><label htmlFor="project-goal">{t('project.goal')} <span>{t('project.goalOptional')}</span></label><textarea id="project-goal" value={goal} onChange={e => setGoal(e.target.value)} placeholder={t('project.goalPlaceholder')} rows={3} /><fieldset className="mode-picker"><legend>{t('project.mode')}</legend><label className={mode === 'collaborative' ? 'selected' : ''}><input type="radio" name="research-mode" value="collaborative" checked={mode === 'collaborative'} onChange={() => setMode('collaborative')} /><span><strong>{t('chat.collaborative')}</strong><small>{t('project.collaborativeDescription')}</small></span></label><label className={mode === 'autonomous' ? 'selected' : ''}><input type="radio" name="research-mode" value="autonomous" checked={mode === 'autonomous'} onChange={() => setMode('autonomous')} /><span><strong>{t('project.autonomous')}</strong><small>{t('project.autonomousDescription')}</small></span></label></fieldset><p className="project-limits">{t('project.limits')}</p>{error && <p className="form-error" role="alert">{formatUiMessage(error, t)}</p>}<div className="dialog-footer"><span><MessageSquare size={13} />{mode === 'collaborative' ? t('project.youDecide') : t('project.authorize')}</span><button className="primary-button" type="submit" disabled={!name.trim() || busy}>{busy && <LoaderCircle size={14} className="spin" />}{t('project.create')}</button></div></form></dialog>
+  const submit = async (event: FormEvent) => { event.preventDefault(); if (!name.trim() || busy) return; setError(''); try { await onCreate(name.trim(), goal.trim(), mode, runtime) } catch (e) { setError(errorText(e, t)) } }
+  return <dialog ref={dialog} className="project-dialog" onCancel={event => { if (busy) event.preventDefault(); else onClose() }} onClick={event => { if (event.target === event.currentTarget && !busy) onClose() }}><form onSubmit={submit}><div className="dialog-header"><div className="dialog-symbol"><FlaskConical size={20} /></div><button className="icon-button" type="button" onClick={onClose} disabled={busy} aria-label={t('project.close')}><X size={18} /></button></div><h2>{t('home.start')}</h2><p>{t('project.description')}</p><label htmlFor="project-name">{t('project.name')}</label><input id="project-name" autoFocus value={name} maxLength={100} onChange={e => setName(e.target.value)} placeholder={t('project.namePlaceholder')} required /><label htmlFor="project-goal">{t('project.goal')} <span>{t('project.goalOptional')}</span></label><textarea id="project-goal" value={goal} onChange={e => setGoal(e.target.value)} placeholder={t('project.goalPlaceholder')} rows={3} /><fieldset className="new-project-runtime"><legend>{t('runtime.label')}</legend><RuntimeFields value={runtime} onChange={setRuntime} runtimes={runtimes} disabled={busy} /></fieldset><fieldset className="mode-picker"><legend>{t('project.mode')}</legend><label className={mode === 'collaborative' ? 'selected' : ''}><input type="radio" name="research-mode" value="collaborative" checked={mode === 'collaborative'} onChange={() => setMode('collaborative')} /><span><strong>{t('chat.collaborative')}</strong><small>{t('project.collaborativeDescription')}</small></span></label><label className={mode === 'autonomous' ? 'selected' : ''}><input type="radio" name="research-mode" value="autonomous" checked={mode === 'autonomous'} onChange={() => setMode('autonomous')} /><span><strong>{t('project.autonomous')}</strong><small>{t('project.autonomousDescription')}</small></span></label></fieldset><p className="project-limits">{t('project.limits')}</p>{error && <p className="form-error" role="alert">{formatUiMessage(error, t)}</p>}<div className="dialog-footer"><span><MessageSquare size={13} />{mode === 'collaborative' ? t('project.youDecide') : t('project.authorize')}</span><button className="primary-button" type="submit" disabled={!name.trim() || busy}>{busy && <LoaderCircle size={14} className="spin" />}{t('project.create')}</button></div></form></dialog>
 }
 
 function parseCSV(source: string): string[][] {

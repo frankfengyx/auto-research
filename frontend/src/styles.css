@@ -14,6 +14,45 @@
   --accent:#477861;
   --sidebar:#202628
 }
+
+/* Runtime settings stay secondary to the research conversation. */
+.project-runtime { position: relative; margin: 0 0 8px; }
+.runtime-trigger { display: flex; align-items: center; gap: 7px; max-width: 100%; border: 0; padding: 4px 2px; background: transparent; text-align: left; font-size: 12px; color: #5f6d64; }
+.runtime-trigger-label { flex-shrink: 0; color: #7b857e; }
+.runtime-trigger-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.runtime-trigger .status-dot, .runtime-trigger svg { flex-shrink: 0; }
+.runtime-popover { position: absolute; z-index: 20; left: 0; bottom: calc(100% + 8px); width: min(500px, 100%); max-height: min(520px, 65dvh); overflow-y: auto; border: 1px solid #dfe5df; border-radius: 12px; padding: 16px; background: #fff; box-shadow: 0 12px 38px #24372b24; }
+.runtime-panel-header, .runtime-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.runtime-panel-header { margin-bottom: 12px; }
+.runtime-panel-header strong { font-weight: 550; font-size: 14px; }
+.runtime-fields { display: flex; flex-wrap: wrap; gap: 10px; }
+.runtime-field { display: flex; flex: 1 1 120px; min-width: 0; flex-direction: column; gap: 6px; }
+.runtime-model-field { flex-basis: 220px; }
+.runtime-field > label, .project-dialog .runtime-field > label { margin: 0; font-size: 12px; font-weight: 400; color: #637066; }
+.runtime-field select { width: 100%; min-width: 0; padding: 8px 24px 8px 9px; background: #fafcf9; color: #354339; border: 1px solid #dce2dc; border-radius: 6px; font-size: 13px; }
+.runtime-field select:focus-visible { outline: 2px solid #6f9b7d; outline-offset: 2px; }
+.runtime-help { flex-basis: 100%; margin: 4px 0 0; font-size: 12px; color: #6d786f; line-height: 1.65; }
+.runtime-popover > .runtime-help { margin-top: 12px; }
+.runtime-current { margin: 12px 0 0; padding: 9px 10px; border-radius: 6px; background: #f4f6f3; font-size: 12px; overflow-wrap: anywhere; line-height: 1.6; }
+.runtime-current > span { display: block; color: #718077; font-size: 11px; }
+.runtime-footer { margin-top: 15px; }
+.runtime-footer .primary-button { min-height: 33px; padding: 7px 12px; font-size: 12px; }
+.runtime-footer .text-button { font-size: 12px; }
+.runtime-diagnostic { flex-basis: 100%; font-size: 12px; color: #7b7063; }
+.runtime-diagnostic summary { cursor: pointer; }
+.runtime-diagnostic p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 100px; overflow-y: auto; }
+.new-project-runtime { padding: 0; border: 0; margin: 20px 0 0; min-width: 0; }
+.new-project-runtime legend { font-size: 14px; margin-bottom: 10px; color: #4b574e; }
+.run-history { margin: 20px 0; color: #68766d; font-size: 12px; }
+.run-history > summary { cursor: pointer; padding: 6px 0; }
+.run-history ol { list-style: none; padding: 0; margin: 8px 0 0; border: 1px solid #e6ebe4; border-radius: 8px; overflow: hidden; }
+.run-history li { padding: 12px 14px; background: #fafcf9; }
+.run-history li + li { border-top: 1px solid #e6ebe4; }
+.run-history li > div { display: flex; justify-content: space-between; gap: 14px; }
+.run-history strong { font-weight: 500; color: #45564a; }
+.run-history p { margin: 6px 0 0; overflow-wrap: anywhere; line-height: 1.6; }
+.run-runtime-label { margin-right: 8px; color: #89948b; }
+@media (max-width: 600px) { .runtime-model-field { flex-basis: 180px; } .runtime-popover { width: 100%; } }
 * {
   box-sizing:border-box
 }
