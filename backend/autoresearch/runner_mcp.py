@@ -1,4 +1,4 @@
-"""Private stdio MCP: Qwen's single, platform-owned foreground executor.
+"""Private stdio MCP: the platform-owned foreground executor.
 
 Not a user-configurable connector. The project path is fixed by the parent;
 requests cannot choose an extra write root or enable networking.
@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 from pathlib import Path
 import signal
 import sys
@@ -15,10 +16,26 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from autoresearch.acp_transport import AcpError, safe_error, start_terminal
+from autoresearch.acp_transport import AcpError, Terminal, check_foreground, safe_error, start_terminal
 
 
-async def serve(root: Path) -> None:
+async def launch(command: str, root: Path, writable: bool):
+    if os.environ.get("AUTORESEARCH_EXECUTION_BACKEND") != "landlock":
+        if not writable:
+            raise AcpError("Read-only executor requires the configured Landlock backend")
+        return await start_terminal({"command": "/bin/sh", "args": ["-c", command]}, root)
+    from autoresearch.linux_sandbox import sandbox_command
+    check_foreground({"command": command})
+    args = sandbox_command(["/bin/sh", "-c", command], root, writable=writable)
+    environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
+                   "HOME": str(root), "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+    process = await asyncio.create_subprocess_exec(*args, cwd=str(root), env=environment,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+    return Terminal(process)
+
+
+async def serve(root: Path, writable: bool = True) -> None:
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=8 * 1024 * 1024)
     protocol = asyncio.StreamReaderProtocol(reader)
@@ -40,7 +57,11 @@ async def serve(root: Path) -> None:
                                       "serverInfo": {"name": "autoresearch-executor", "version": "0.2.0"}}
             elif method == "tools/list":
                 response["result"] = {"tools": [{"name": "execute",
-                    "description": "Run one foreground experiment in the project. No network, background jobs, or writes outside the project.",
+                    "annotations": {"readOnlyHint": not writable, "destructiveHint": writable,
+                                    "openWorldHint": False},
+                    "description": ("Run a foreground shell command in the assigned project. "
+                                    "Read files with cat or Python3. No network or background jobs. "
+                                    + ("Writes are limited to this project." if writable else "Read-only: all file writes are blocked.")),
                     "inputSchema": {"type": "object", "properties": {"command": {"type": "string"},
                         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}},
                         "required": ["command"], "additionalProperties": False}}]}
@@ -50,7 +71,7 @@ async def serve(root: Path) -> None:
                     if set(args) - {"command", "timeout_seconds"}:
                         raise AcpError("blocked: unsupported executor parameters")
                     timeout = min(max(int(args.get("timeout_seconds", 120)), 1), 600)
-                    terminal = await start_terminal({"command": "/bin/sh", "args": ["-c", args["command"]]}, root)
+                    terminal = await launch(args["command"], root, writable)
                     try:
                         await asyncio.wait_for(terminal.process.wait(), timeout)
                         output = await terminal.output()
@@ -75,4 +96,4 @@ async def serve(root: Path) -> None:
 
 if __name__ == "__main__":
     with contextlib.suppress(asyncio.CancelledError):
-        asyncio.run(serve(Path(sys.argv[1]).resolve()))
+        asyncio.run(serve(Path(sys.argv[1]).resolve(), len(sys.argv) < 3 or sys.argv[2] == "write"))

@@ -292,9 +292,12 @@ class Engine:
                 atomic_text(self.store.safe_path(pid, f"logs/{run['id']}-invalid-output.txt"), text)
                 raise RuntimeError(self.store.text(pid, "agent 结构化输出无效，原始输出已保存；未继续调度：{error}", error=self.store.text(pid, str(exc)))) from exc
             summary = parsed.get("summary", parsed.get("response", self.store.text(pid, "步骤完成")))
-            self.store.update(run["id"], status="completed", summary=summary, finished_at=now(), thread_id=result.thread_id,
-                              result=parsed, validation_status="unverified")
-            self.store.event(pid, "run_completed", summary[:300], run_id=run["id"])
+            engineering_failure = role == "worker" and parsed.get("outcome") == "engineering_failure"
+            self.store.update(run["id"], status="failed" if engineering_failure else "completed", summary=summary,
+                              finished_at=now(), thread_id=result.thread_id, result=parsed,
+                              error=f"engineering_failure: {summary}" if engineering_failure else None,
+                              validation_status="unverified")
+            self.store.event(pid, "run_failed" if engineering_failure else "run_completed", summary[:300], run_id=run["id"])
             if self.store.get(pid, "project")["plan_version"] != run["plan_version"]:
                 raise PlanChanged(self.store.text(pid, "用户已修订需求；本轮输出保留为旧版本，未据此继续调度"))
             return self.store.get(run["id"]), parsed
@@ -453,6 +456,11 @@ full_experiment_authorized仅在用户本条明确要求完整实验时为true�
                     pipeline[step + "_artifact_id"] = art["id"]
                     pipeline[step + "_outcome"] = out["outcome"]
                     self.store.message(pid, "assistant", out["summary"], agent_role="worker", run_id=run["id"])
+                    if out["outcome"] == "engineering_failure":
+                        # Preserve diagnostics, but do not turn a failed experiment into a
+                        # completed research pipeline via review/report. Resume re-plans it.
+                        self.store.update(pid, pipeline=pipeline)
+                        raise RuntimeError(f"engineering_failure: {out['summary']}")
                     self.set_pipeline(pid, pipeline, "review_" + step)
                 elif step in ("review_pilot", "review_full"):
                     target = "pilot" if step == "review_pilot" else "full"
