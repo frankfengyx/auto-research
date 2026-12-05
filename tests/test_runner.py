@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from autoresearch.runner import CodexRunner
+from autoresearch.runner import CodexRunner, infrastructure_failure
 
 
 FAKE_CLI = r'''#!/usr/bin/env python3
@@ -65,6 +65,10 @@ for line in sys.stdin:
    send({'id':900,'method':'example/unsupported','params':{}}); continue
   if MODE=='model_error':
    event('error',{'threadId':'thread-'+str(os.getpid()),'error':{'message':'Model unavailable'},'willRetry':False}); continue
+  if MODE=='sandbox_failure':
+   event('item/completed',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':{'type':'commandExecution','status':'failed','aggregatedOutput':'bwrap: No permissions to create a new namespace'}})
+  if MODE=='mcp_approval_failure':
+   event('item/completed',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':{'type':'mcpToolCall','status':'failed','error':{'message':'MCP tool call requires approval, but approval policy is never'}}})
   if MODE=='retry':
    print(json.dumps({'target':'codex_core::responses_retry','fields':{'retries':1,'max_retries':5,'sampling_error':'request timed out','secret':'must-not-leak'}}),file=sys.stderr,flush=True)
    continue
@@ -256,6 +260,58 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         requests = {m.get("method"): m.get("params") for m in self.requests()}
         self.assertEqual(requests["thread/start"]["config"]["web_search"], "disabled")
         self.assertEqual(requests["turn/start"]["effort"], "low")
+
+    async def test_sandbox_failure_cannot_be_followed_by_false_success(self):
+        result = await self.runner("sandbox_failure").run(self.root, "x", self.event, self.cancel)
+        self.assertIn("Local execution was blocked", result.error)
+        self.assertNotIn("completed", [event["type"] for event in self.events])
+
+    async def test_mcp_approval_failure_is_failed_and_preserves_tool_event(self):
+        result = await self.runner("mcp_approval_failure").run(self.root, "x", self.event, self.cancel)
+        self.assertIn("tool approval configuration", result.error)
+        self.assertTrue(any(e.get("payload", {}).get("item", {}).get("type") == "mcpToolCall" for e in self.events))
+        self.assertNotIn("completed", [e["type"] for e in self.events])
+
+    def test_reading_old_failure_logs_does_not_fail_a_new_run(self):
+        old_error = "bwrap: No permissions to create a new namespace"
+        for item in (
+            {"type": "commandExecution", "status": "completed", "exitCode": 0,
+             "aggregatedOutput": old_error},
+            {"type": "mcpToolCall", "status": "completed",
+             "result": {"content": [{"type": "text", "text": old_error}]}},
+            {"type": "commandExecution", "status": "failed", "exitCode": 1,
+             "command": "grep '" + old_error + "' logs.txt", "aggregatedOutput": ""},
+        ):
+            with self.subTest(item=item):
+                self.assertFalse(infrastructure_failure(item))
+        self.assertTrue(infrastructure_failure({"type": "mcpToolCall", "status": "failed",
+            "result": {"content": [{"type": "text", "text": "Sandbox blocked: Landlock is unavailable"}]}}))
+
+    async def test_managed_execution_keeps_native_readonly_policy(self):
+        with patch.dict(os.environ, {"AUTORESEARCH_EXECUTION_BACKEND": "landlock"}), \
+             patch("autoresearch.runner.execution_preflight", new_callable=AsyncMock) as probe:
+            result = await self.runner().run(self.root, "x", self.event, self.cancel, role="worker")
+        self.assertIsNone(result.error)
+        probe.assert_awaited_once()
+        requests = {m.get("method"): m.get("params") for m in self.requests()}
+        thread = requests["thread/start"]
+        self.assertEqual(thread["sandbox"], "read-only")
+        self.assertFalse(thread["config"]["features"]["shell_tool"])
+        self.assertTrue(thread["config"]["mcp_servers"]["autoresearch"]["required"])
+        self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["tools"],
+                         {"execute": {"approval_mode": "approve"}})
+        self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["enabled_tools"], ["execute"])
+        self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["args"][-1], "write")
+        self.assertEqual(requests["turn/start"]["sandboxPolicy"]["type"], "readOnly")
+
+    async def test_failed_execution_probe_is_not_ready(self):
+        with patch("autoresearch.runner.sys.platform", "linux"), \
+             patch("autoresearch.runner.execution_preflight", new_callable=AsyncMock,
+                   side_effect=RuntimeError("Execution sandbox unavailable")):
+            status = await self.runner().status()
+        self.assertTrue(status["logged_in"])
+        self.assertFalse(status["ready"])
+        self.assertIn("sandbox unavailable", status["error"])
 
     async def test_host_chat_bridge_is_not_inherited_and_auth_sandbox_are_preserved(self):
         removed = {key: "host-only" for key in (
