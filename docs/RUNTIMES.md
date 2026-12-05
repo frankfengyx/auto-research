@@ -59,9 +59,23 @@ Codex 可用 `AUTORESEARCH_MODEL`、`AUTORESEARCH_REASONING_EFFORT` 设置默认
 
 ## Local execution and validation / 本地执行与验证范围
 
-Codex uses its app-server protocol and permission controls. The other three runtimes use ACP and platform-controlled local command execution. Local commands require macOS `sandbox-exec` or usable Linux `bwrap` (Bubblewrap): workspace writes are scoped, and command network access is disabled. Model-service requests run outside that command sandbox. These controls do not provide complete filesystem read isolation.
+### Restricted Linux containers / 受限 Linux 容器
 
-Codex 使用 app-server 协议及其权限控制；另外三家使用 ACP 接入，本地命令通过平台受控工具执行。命令沙箱要求 macOS `sandbox-exec` 或可用的 Linux `bwrap`（Bubblewrap），限制工作目录写入并禁止命令联网；模型服务请求在命令沙箱之外。这不等同于完整的文件系统读取隔离。
+Codex readiness now includes a real execution probe on Linux. A successful login alone does not establish that its sandbox can start. Hosts that reject user namespaces may reject the native Bubblewrap sandbox.
+
+Linux 上的 Codex 就绪检查包含真实命令执行探针。登录成功不代表沙箱可用；禁止用户命名空间的容器可能无法启动默认 Bubblewrap 沙箱。
+
+For a managed Linux deployment, administrators can explicitly select `AUTORESEARCH_EXECUTION_BACKEND=landlock` and set `AUTORESEARCH_SANDBOX_UID` / `AUTORESEARCH_SANDBOX_GID` to a dedicated, non-root execution account. This requires Landlock ABI 3+ and system `libseccomp2`. Run `python3 backend/autoresearch/linux_sandbox.py --preflight` with those same variables before starting the service. The probe must pass; there is no unrestricted fallback.
+
+受管理的 Linux 部署可显式设置 `AUTORESEARCH_EXECUTION_BACKEND=landlock`，并用 `AUTORESEARCH_SANDBOX_UID` / `AUTORESEARCH_SANDBOX_GID` 指定专用非 root 执行账户。需要 Landlock ABI 3+ 和系统 `libseccomp2`。启动前使用相同环境变量运行 `python3 backend/autoresearch/linux_sandbox.py --preflight`；探针失败时停止，不退回无限制运行。
+
+In this mode, Codex keeps a native read-only policy and uses one platform-owned MCP tool for file reads and experiments. Its payload drops privileges, reads only the assigned project and system runtime paths, writes only the worker workspace, and cannot create network/Unix sockets or escape its process group. Other research roles cannot write. Additional read-only runtime/dataset directories require administrator configuration through `AUTORESEARCH_SANDBOX_READ_ROOTS` (colon-separated). Do not include credential directories. Landlock does not hide every filesystem metadata query; this mode does not provide GPU access or a resource scheduler.
+
+此模式保留 Codex 原生只读权限，通过一个平台自带 MCP 工具读取资料、执行实验。执行子进程降权，只能读取当前项目及系统运行时目录，只有 worker 可写当前工作目录；网络、Unix socket 和脱离进程组均受内核限制。其他研究角色只读。额外运行时或数据集只读目录由管理员通过 `AUTORESEARCH_SANDBOX_READ_ROOTS` 配置（冒号分隔），不要包含凭据目录。Landlock 不完全隐藏文件存在性等元信息；该模式暂不提供 GPU 访问或资源调度。
+
+Codex uses its app-server protocol and permission controls, with the optional managed Linux executor described above. The other three runtimes use ACP and platform-controlled local command execution. The default ACP executor requires macOS `sandbox-exec` or usable Linux `bwrap` (Bubblewrap): workspace writes are scoped, and command network access is disabled. Model-service requests run outside that command sandbox. The default executor does not provide complete filesystem read isolation.
+
+Codex 使用 app-server 协议及其权限控制，也可选择上文的受管理 Linux 执行器；另外三家使用 ACP 接入，本地命令通过平台受控工具执行。默认 ACP 命令沙箱要求 macOS `sandbox-exec` 或可用的 Linux `bwrap`（Bubblewrap），限制工作目录写入并禁止命令联网；模型服务请求在命令沙箱之外。默认执行器不提供完整的文件系统读取隔离。
 
 If the required sandbox is unavailable, local experiments are blocked with an error. Do not bypass this using `--yolo` or unrestricted access. Linux availability depends on both Bubblewrap installation and host permissions; Linux research execution has not been validated end to end in this preview.
 

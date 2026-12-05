@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import mimetypes
@@ -155,6 +156,15 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
         return {"project": project(pid), **{plural: store.list(kind, pid) for kind, plural in [
             ("message", "messages"), ("artifact", "artifacts"), ("decision", "decisions"),
             ("run", "runs"), ("reference", "references"), ("event", "events")]}}
+
+    @app.get("/api/projects/{pid}/runs/{rid}/activity")
+    async def run_activity(pid: str, rid: str):
+        try:
+            return await asyncio.to_thread(engine.activity.get, pid, rid)
+        except KeyError:
+            raise HTTPException(404, "记录不存在")
+        except ValueError:
+            raise HTTPException(400, "无效文件路径")
 
     @app.post("/api/projects/{pid}/messages", status_code=201)
     async def message(pid: str, payload: MessageInput):

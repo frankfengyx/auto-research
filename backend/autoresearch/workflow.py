@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .store import Store, atomic_text, now, uid
 from .runtime import RuntimeManager, default_runtime
+from .activity import ActivityProjection
 
 
 def object_schema(properties: dict) -> dict:
@@ -56,6 +57,7 @@ class Engine:
         self.cancels: dict[str, asyncio.Event] = {}
         self.slots = asyncio.Semaphore(2)
         self.stopping = False
+        self.activity = ActivityProjection(store)
 
     def active(self, project_id: str) -> bool:
         task = self.tasks.get(project_id)
@@ -237,17 +239,24 @@ class Engine:
             run_runner = self.runtimes.create(execution)
             cwd = self.workspace(pid, run["id"], role)
             reconnecting = False
-            async def on_event(event: dict):
-                nonlocal reconnecting
+            persisted_thread_id = None
+            event_lock = asyncio.Lock()
+
+            def persist_event(event: dict):
+                nonlocal reconnecting, persisted_thread_id
                 # Persist detailed runner events; the central chat only gets milestones.
                 log = self.store.safe_path(pid, f"logs/{run['id']}.jsonl")
                 log.parent.mkdir(exist_ok=True)
+                record = {"at": now(), **event}
                 with log.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps({"at": now(), **event}, ensure_ascii=False) + "\n")
+                    out.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    offset = out.tell() if event.get("type") not in {"assistant_delta", "usage"} else 0
+                self.activity.publish(pid, run["id"], record, offset)
                 if event.get("type") in ("started", "error", "blocked", "usage"):
                     self.store.event(pid, event["type"], str(event.get("message", event.get("type"))), run_id=run["id"])
-                if event.get("thread_id"):
+                if event.get("thread_id") and event["thread_id"] != persisted_thread_id:
                     self.store.update(run["id"], thread_id=event["thread_id"])
+                    persisted_thread_id = event["thread_id"]
                 if event.get("type") == "started":
                     payload = event.get("payload") or {}
                     reported = payload.get("resolved_runtime")
@@ -269,6 +278,30 @@ class Engine:
                 elif reconnecting and event.get("type") == "assistant_delta":
                     reconnecting = False
                     self.store.update(run["id"], summary=self.store.text(pid, "模型已恢复响应，正在整理本轮结果。"))
+
+            async def on_event(event: dict):
+                # FUSE/log and SQLite operations must not occupy the HTTP event
+                # loop. Await each write under a FIFO lock: no event drops,
+                # reordering, or unbounded background persistence queue.
+                async with event_lock:
+                    write = asyncio.create_task(asyncio.to_thread(persist_event, deepcopy(event)))
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        # Cancelling to_thread cannot stop its OS thread. Drain
+                        # this one already-started write before run() finalizes
+                        # cancellation, otherwise it could overwrite final state
+                        # or a later batch after the runner has returned.
+                        while not write.done():
+                            try:
+                                await asyncio.shield(write)
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception:
+                                break
+                        if not write.cancelled():
+                            write.exception()  # retrieve a failed write on cancellation
+                        raise
             output_language = "English" if p["language"] == "en" else "中文"
             prompt = POLICY + f"\nOutput language: {p['language']}. All user-facing text (including response, titles, hypotheses, plans, summaries, issues and report content) must be in {output_language}. Do not translate existing source files or history.\n" + "读取 project_context.json 了解当前目标、真实来源和历史。\n" + instructions
             async with self.slots:
@@ -292,9 +325,12 @@ class Engine:
                 atomic_text(self.store.safe_path(pid, f"logs/{run['id']}-invalid-output.txt"), text)
                 raise RuntimeError(self.store.text(pid, "agent 结构化输出无效，原始输出已保存；未继续调度：{error}", error=self.store.text(pid, str(exc)))) from exc
             summary = parsed.get("summary", parsed.get("response", self.store.text(pid, "步骤完成")))
-            self.store.update(run["id"], status="completed", summary=summary, finished_at=now(), thread_id=result.thread_id,
-                              result=parsed, validation_status="unverified")
-            self.store.event(pid, "run_completed", summary[:300], run_id=run["id"])
+            engineering_failure = role == "worker" and parsed.get("outcome") == "engineering_failure"
+            self.store.update(run["id"], status="failed" if engineering_failure else "completed", summary=summary,
+                              finished_at=now(), thread_id=result.thread_id, result=parsed,
+                              error=f"engineering_failure: {summary}" if engineering_failure else None,
+                              validation_status="unverified")
+            self.store.event(pid, "run_failed" if engineering_failure else "run_completed", summary[:300], run_id=run["id"])
             if self.store.get(pid, "project")["plan_version"] != run["plan_version"]:
                 raise PlanChanged(self.store.text(pid, "用户已修订需求；本轮输出保留为旧版本，未据此继续调度"))
             return self.store.get(run["id"]), parsed
@@ -453,6 +489,11 @@ full_experiment_authorized仅在用户本条明确要求完整实验时为true�
                     pipeline[step + "_artifact_id"] = art["id"]
                     pipeline[step + "_outcome"] = out["outcome"]
                     self.store.message(pid, "assistant", out["summary"], agent_role="worker", run_id=run["id"])
+                    if out["outcome"] == "engineering_failure":
+                        # Preserve diagnostics, but do not turn a failed experiment into a
+                        # completed research pipeline via review/report. Resume re-plans it.
+                        self.store.update(pid, pipeline=pipeline)
+                        raise RuntimeError(f"engineering_failure: {out['summary']}")
                     self.set_pipeline(pid, pipeline, "review_" + step)
                 elif step in ("review_pilot", "review_full"):
                     target = "pilot" if step == "review_pilot" else "full"

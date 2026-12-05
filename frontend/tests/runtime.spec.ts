@@ -110,3 +110,30 @@ test('unready selected agent blocks sending and settings remain bilingual at com
   await page.getByRole('button', { name: '切换到中文' }).click()
   await expect(page.getByRole('alert')).toContainText('WorkBuddy 尚未就绪')
 })
+
+test('catalog loading and rechecking never report an unconfirmed missing installation', async ({ page }) => {
+  await fixture(page)
+  let finishInitial!: () => void, finishRefresh!: () => void
+  const initial = new Promise<void>(resolve => { finishInitial = resolve })
+  const refresh = new Promise<void>(resolve => { finishRefresh = resolve })
+  await page.route('**/api/runtimes*', async route => {
+    const rechecking = new URL(route.request().url()).searchParams.get('refresh') === 'true'
+    await (rechecking ? refresh : initial)
+    await route.fulfill({ json: { runtimes: [{ ...catalog[0], installed: rechecking, ready: rechecking }] } })
+  })
+  await page.goto('/')
+  const status = page.locator('.connection-status')
+  await expect(status).toContainText('正在检测本机 agent')
+  await expect(status).not.toContainText('未安装')
+  await page.getByRole('button', { name: 'Switch to English' }).click()
+  await expect(status).toContainText('Checking local agents')
+  await expect(status).not.toContainText('Not installed')
+  finishInitial()
+  await expect(status).toContainText('Codex · Not installed')
+  await status.click()
+  await page.getByRole('button', { name: 'Check again', exact: true }).click()
+  await expect(status).toContainText('Checking local agents')
+  await expect(status).not.toContainText('Not installed')
+  finishRefresh()
+  await expect(status).toContainText('Codex · Ready')
+})
