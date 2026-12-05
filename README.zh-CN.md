@@ -8,7 +8,7 @@
 
 ## 让你使用的 Agent 帮忙安装
 
-在你正在使用的 **Codex、Qwen Code、Kimi Code 或 WorkBuddy** 对话窗口中粘贴下面的提示词，将方括号替换为该 agent 的名称：
+在你正在使用的 **Codex、Qwen Code、Kimi Code 或 WorkBuddy/CodeBuddy** 对话窗口中粘贴下面的提示词，将方括号替换为该 agent 的名称：
 
 ```text
 请在这台机器安装并启动 Auto Research：https://github.com/frankfengyx/auto-research。我正在使用 [Codex / Qwen Code / Kimi Code / WorkBuddy]，请将同一种 agent 配置为研究运行器，优先复用已有 CLI，仅在缺少时安装。按 docs/INSTALL_WITH_AGENT.md 操作，保留已有文件和工具配置，验证网页及健康接口实际可用，最后告诉我本地访问地址。账号登录由我本人完成。

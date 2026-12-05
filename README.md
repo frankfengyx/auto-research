@@ -8,7 +8,7 @@ A local, conversation-first research workspace.
 
 ## Install with your agent
 
-Paste this prompt into the agent you already use: **Codex, Qwen Code, Kimi Code, or WorkBuddy**. Replace the bracketed choice with that agent's name:
+Paste this prompt into the agent you already use: **Codex, Qwen Code, Kimi Code, or WorkBuddy/CodeBuddy**. Replace the bracketed choice with that agent's name:
 
 ```text
 Install and start Auto Research from https://github.com/frankfengyx/auto-research on this machine. I am using [Codex / Qwen Code / Kimi Code / WorkBuddy]; configure the same agent for research, reusing its CLI if available and installing it only if needed. Follow docs/INSTALL_WITH_AGENT.md, preserve my existing files and tool configuration, verify the UI and health endpoints, and give me the local URL. Leave account sign-in to me.
