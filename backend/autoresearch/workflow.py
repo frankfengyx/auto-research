@@ -237,8 +237,11 @@ class Engine:
             run_runner = self.runtimes.create(execution)
             cwd = self.workspace(pid, run["id"], role)
             reconnecting = False
-            async def on_event(event: dict):
-                nonlocal reconnecting
+            persisted_thread_id = None
+            event_lock = asyncio.Lock()
+
+            def persist_event(event: dict):
+                nonlocal reconnecting, persisted_thread_id
                 # Persist detailed runner events; the central chat only gets milestones.
                 log = self.store.safe_path(pid, f"logs/{run['id']}.jsonl")
                 log.parent.mkdir(exist_ok=True)
@@ -246,8 +249,9 @@ class Engine:
                     out.write(json.dumps({"at": now(), **event}, ensure_ascii=False) + "\n")
                 if event.get("type") in ("started", "error", "blocked", "usage"):
                     self.store.event(pid, event["type"], str(event.get("message", event.get("type"))), run_id=run["id"])
-                if event.get("thread_id"):
+                if event.get("thread_id") and event["thread_id"] != persisted_thread_id:
                     self.store.update(run["id"], thread_id=event["thread_id"])
+                    persisted_thread_id = event["thread_id"]
                 if event.get("type") == "started":
                     payload = event.get("payload") or {}
                     reported = payload.get("resolved_runtime")
@@ -269,6 +273,30 @@ class Engine:
                 elif reconnecting and event.get("type") == "assistant_delta":
                     reconnecting = False
                     self.store.update(run["id"], summary=self.store.text(pid, "模型已恢复响应，正在整理本轮结果。"))
+
+            async def on_event(event: dict):
+                # FUSE/log and SQLite operations must not occupy the HTTP event
+                # loop. Await each write under a FIFO lock: no event drops,
+                # reordering, or unbounded background persistence queue.
+                async with event_lock:
+                    write = asyncio.create_task(asyncio.to_thread(persist_event, deepcopy(event)))
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        # Cancelling to_thread cannot stop its OS thread. Drain
+                        # this one already-started write before run() finalizes
+                        # cancellation, otherwise it could overwrite final state
+                        # or a later batch after the runner has returned.
+                        while not write.done():
+                            try:
+                                await asyncio.shield(write)
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception:
+                                break
+                        if not write.cancelled():
+                            write.exception()  # retrieve a failed write on cancellation
+                        raise
             output_language = "English" if p["language"] == "en" else "中文"
             prompt = POLICY + f"\nOutput language: {p['language']}. All user-facing text (including response, titles, hypotheses, plans, summaries, issues and report content) must be in {output_language}. Do not translate existing source files or history.\n" + "读取 project_context.json 了解当前目标、真实来源和历史。\n" + instructions
             async with self.slots:
