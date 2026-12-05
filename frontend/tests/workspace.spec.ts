@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test'
 
-const zhHomeTitle = '让想法走向可验证的发现。'
-const enHomeTitle = 'Turn ideas into verifiable discoveries.'
+const zhHomeTitle = '今天想研究什么？'
+const enHomeTitle = 'What would you like to research?'
 const zhDemoBanner = '演示空间 · 内容为预置样例，未执行真实模型或实验。'
 const enDemoBanner = 'Demo workspace · Preset examples only. No real models or experiments were run.'
 

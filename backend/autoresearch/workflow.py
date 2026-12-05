@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .store import Store, atomic_text, now, uid
 from .runtime import RuntimeManager, default_runtime
+from .activity import ActivityProjection
 
 
 def object_schema(properties: dict) -> dict:
@@ -56,6 +57,7 @@ class Engine:
         self.cancels: dict[str, asyncio.Event] = {}
         self.slots = asyncio.Semaphore(2)
         self.stopping = False
+        self.activity = ActivityProjection(store)
 
     def active(self, project_id: str) -> bool:
         task = self.tasks.get(project_id)
@@ -245,8 +247,11 @@ class Engine:
                 # Persist detailed runner events; the central chat only gets milestones.
                 log = self.store.safe_path(pid, f"logs/{run['id']}.jsonl")
                 log.parent.mkdir(exist_ok=True)
+                record = {"at": now(), **event}
                 with log.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps({"at": now(), **event}, ensure_ascii=False) + "\n")
+                    out.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    offset = out.tell() if event.get("type") not in {"assistant_delta", "usage"} else 0
+                self.activity.publish(pid, run["id"], record, offset)
                 if event.get("type") in ("started", "error", "blocked", "usage"):
                     self.store.event(pid, event["type"], str(event.get("message", event.get("type"))), run_id=run["id"])
                 if event.get("thread_id") and event["thread_id"] != persisted_thread_id:

@@ -1,0 +1,204 @@
+"""Public activity projection: protocol fixtures, no accounts or model calls."""
+import asyncio
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from autoresearch.activity import ActivityProjection, READ_BYTES, project_event
+from autoresearch.app import create_app
+from autoresearch.store import now
+
+
+def event(item, complete=True):
+    return {"at": "2026-12-06T00:00:00+00:00", "type": "activity",
+            "method": "item/completed" if complete else "item/started", "payload": {"item": item}}
+
+
+class ActivityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="activity-api-")
+        self.addCleanup(self.temp.cleanup)
+        self.app = create_app(Path(self.temp.name))
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(self.app), base_url="http://testserver")
+        self.addAsyncCleanup(self.client.aclose)
+        self.pid = (await self.client.post("/api/projects", json={"name": "Activity fixture"})).json()["id"]
+        self.store = self.app.state.store
+        self.projector = self.app.state.engine.activity
+        self.rid = "run_activity_fixture"
+        self.store.put("run", {"id": self.rid, "project_id": self.pid, "role": "worker", "stage": "pilot",
+            "status": "running", "created_at": now(), "finished_at": None})
+        self.root = self.store.project_dir(self.pid)
+        self.log = self.store.safe_path(self.pid, f"logs/{self.rid}.jsonl")
+        self.log.parent.mkdir(exist_ok=True)
+        self.url = f"/api/projects/{self.pid}/runs/{self.rid}/activity"
+
+    def write(self, events):
+        self.log.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    async def response(self):
+        result = await self.client.get(self.url)
+        self.assertEqual(result.status_code, 200, result.text)
+        return result.json()
+
+    async def test_live_upsert_status_and_no_raw_output_or_error_word_false_positive(self):
+        start = event({"type": "mcpToolCall", "id": "call-1", "server": "autoresearch", "tool": "execute",
+                       "status": "inProgress", "arguments": {"command": "cat prior.log"}}, False)
+        complete = event({**start["payload"]["item"], "status": "completed", "result": {"content": [
+            {"type": "text", "text": json.dumps({"output": "bwrap: no permissions PRIVATE_OUTPUT", "exitStatus": {"exitCode": 0}})}]}})
+        for index, record in enumerate((start, complete)):
+            self.projector.publish(self.pid, self.rid, record, index + 1)
+        data = await self.response()
+        self.assertEqual(data["source"], "live")
+        command = data["items"][1]
+        self.assertEqual(len(data["items"]), 2)
+        self.assertEqual(command["status"], "completed")
+        self.assertEqual(command["label"], "Read file")
+        self.assertEqual(command["exit_code"], 0)
+        self.assertIn("started_at", command)
+        self.assertIn("finished_at", command)
+        self.assertNotIn("PRIVATE_OUTPUT", json.dumps(data))
+
+    async def test_hidden_reasoning_final_json_deltas_and_credentials_are_not_public(self):
+        secret = "TEST_CREDENTIAL_123"
+        command = f'OPENAI_API_KEY="{secret}" python3 {self.root}/workspace/test.py --password {secret} /root/private/file https://user:{secret}@example.com/test?token={secret}'
+        records = [
+            event({"type": "reasoning", "id": "r", "summary": ["HIDDEN_THOUGHT"]}),
+            event({"type": "agentMessage", "id": "f", "phase": "final_answer", "text": '{"summary":"RAW_FINAL_JSON"}'}),
+            event({"type": "agentMessage", "id": "missing", "text": "MISSING_PHASE"}),
+            event({"type": "agentMessage", "id": "j", "phase": "commentary", "text": '{"summary":"COMMENTARY_JSON"}'}),
+            {"type": "assistant_delta", "delta": "RAW_DELTA"},
+            {"type": "completed", "method": "turn/completed", "payload": {"turn": {"items": [{"type": "reasoning", "text": "HIDDEN_TURN"}]}}},
+            event({"type": "agentMessage", "id": "c", "phase": "commentary", "text": "Checking available files."}),
+            event({"type": "commandExecution", "id": "cmd", "command": command, "exitCode": 0}),
+        ]
+        self.write(records)
+        text = json.dumps(await self.response())
+        for hidden in ("HIDDEN_THOUGHT", "RAW_FINAL_JSON", "MISSING_PHASE", "COMMENTARY_JSON", "RAW_DELTA", "HIDDEN_TURN", secret, "/root/private", str(self.root)):
+            self.assertNotIn(hidden, text)
+        self.assertIn("Checking available files", text)
+        self.assertIn("project/workspace/test.py", text)
+        self.assertIn("https://example.com/test", text)
+
+    async def test_cross_project_missing_run_and_missing_log(self):
+        other = (await self.client.post("/api/projects", json={"name": "Other"})).json()["id"]
+        self.assertEqual((await self.client.get(f"/api/projects/{other}/runs/{self.rid}/activity")).status_code, 404)
+        self.assertEqual((await self.client.get(f"/api/projects/{self.pid}/runs/missing/activity")).status_code, 404)
+        self.assertEqual((await self.response())["items"], [])
+        self.assertEqual((await self.response())["source"], "empty")
+
+    async def test_terminal_state_never_marks_missing_tool_receipt_completed(self):
+        self.write([event({"type": "commandExecution", "id": "unfinished", "command": "python3 job.py"}, False)])
+        for status, expected in (("cancelled", "cancelled"), ("interrupted", "interrupted"), ("failed", "interrupted"), ("completed", "interrupted")):
+            with self.subTest(status=status):
+                self.store.update(self.rid, status=status, finished_at=now())
+                data = await self.response()
+                self.assertEqual(data["items"][0]["status"], status)
+                self.assertEqual(data["items"][1]["status"], expected)
+
+    async def test_snapshot_bounds_and_tokens_do_not_write_snapshot(self):
+        with patch("autoresearch.activity.atomic_text", wraps=__import__("autoresearch.activity", fromlist=["atomic_text"]).atomic_text) as write:
+            for index in range(1000):
+                self.projector.publish(self.pid, self.rid, {"type": "assistant_delta", "delta": "secret"}, index)
+            self.assertEqual(write.call_count, 0)
+            for index in range(85):
+                self.projector.publish(self.pid, self.rid, event({"type": "commandExecution", "id": str(index), "command": "x" * 2000, "exitCode": 0}), index)
+        data = await self.response()
+        self.assertLessEqual(len(data["items"]), 64)
+        self.assertLess(len(json.dumps(data, ensure_ascii=False).encode()), 64 * 1024)
+        self.assertTrue(data["truncated"])
+
+    async def test_history_is_incremental_bounded_cached_and_off_event_loop(self):
+        records = [event({"type": "commandExecution", "id": "first", "command": "echo first", "exitCode": 0})]
+        records += [{"type": "assistant_delta", "delta": "x" * 3000} for _ in range(400)]
+        records += [event({"type": "commandExecution", "id": "last", "command": "echo last", "exitCode": 0})]
+        self.write(records)
+        original = Path.open
+        reads = []
+        loop_thread = threading.get_ident()
+        class SlowRead:
+            def __init__(self, stream): self.stream = stream
+            def __enter__(self): return self
+            def __exit__(self, *args): self.stream.close()
+            def seek(self, *args): return self.stream.seek(*args)
+            def read(self, size=-1):
+                reads.append((size, threading.get_ident()))
+                time.sleep(.1)
+                return self.stream.read(size)
+        def opened(path, *args, **kwargs):
+            stream = original(path, *args, **kwargs)
+            return SlowRead(stream) if path == self.log and args and args[0] == "rb" else stream
+        with patch.object(Path, "open", opened):
+            request = asyncio.create_task(self.client.get(self.url))
+            await asyncio.sleep(.03)
+            self.assertFalse(request.done())
+            self.assertEqual((await self.client.get("/api/health")).status_code, 200)
+            data = (await request).json()
+            self.assertTrue(data["catching_up"])
+            for _ in range(5):
+                data = await self.response()
+                if not data["catching_up"]: break
+            self.assertIn("echo last", json.dumps(data))
+            previous_reads = len(reads)
+            await self.response()
+            self.assertEqual(len(reads), previous_reads)
+        self.assertTrue(all(size == READ_BYTES and thread != loop_thread for size, thread in reads))
+        # A restarted projection resumes from the stored byte cursor.
+        fresh = ActivityProjection(self.store)
+        with patch.object(Path, "open", opened):
+            previous_reads = len(reads)
+            fresh.get(self.pid, self.rid)
+            self.assertEqual(len(reads), previous_reads)
+
+    async def test_acp_search_is_not_claimed_as_web_and_thoughts_are_hidden(self):
+        events = [
+            {"type": "activity", "method": "session/update", "payload": {"sessionUpdate": "tool_call", "toolCallId": "a", "kind": "search", "title": "Search local sources", "status": "in_progress"}},
+            {"type": "activity", "method": "session/update", "payload": {"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed"}},
+            {"type": "activity", "method": "session/update", "payload": {"sessionUpdate": "tool_call", "toolCallId": "b", "kind": "think", "title": "PRIVATE_THOUGHT"}},
+            {"type": "activity", "method": "session/update", "payload": {"sessionUpdate": "tool_call_update", "toolCallId": "b", "status": "completed", "title": "PRIVATE_THOUGHT_UPDATE"}},
+        ]
+        self.write(events)
+        data = await self.response()
+        self.assertEqual(len(data["items"]), 2)
+        self.assertEqual(data["items"][1]["kind"], "tool")
+        self.assertEqual(data["items"][1]["status"], "completed")
+        self.assertEqual(data["items"][1]["label"], "Search local sources")
+        self.assertNotIn("PRIVATE_THOUGHT", json.dumps(data))
+
+    async def test_recovered_partial_tail_and_oversized_line_do_not_poll_forever(self):
+        self.store.update(self.rid, status="interrupted", finished_at=now())
+        self.log.write_bytes(b'{"type":"assistant_delta","delta":"' + b'x' * (READ_BYTES + 50) + b'"}\n' +
+                             (json.dumps(event({"type": "commandExecution", "id": "safe", "command": "echo safe", "exitCode": 0})) + '\n').encode() +
+                             b'{"unfinished":')
+        for _ in range(5):
+            data = await self.response()
+            if not data["catching_up"]: break
+        self.assertFalse(data["catching_up"])
+        self.assertTrue(data["truncated"])
+        self.assertIn("echo safe", json.dumps(data))
+        self.assertNotIn("unfinished", json.dumps(data))
+
+    async def test_retry_completion_and_acp_partial_updates_keep_truthful_status_and_kind(self):
+        self.write([
+            {"type": "retrying", "payload": {"retry": 2}},
+            {"type": "activity", "method": "session/update", "payload": {"sessionUpdate": "tool_call", "toolCallId": "file", "kind": "read", "title": "Reading report", "status": "in_progress"}},
+            {"type": "activity", "method": "session/update", "payload": {"sessionUpdate": "tool_call_update", "toolCallId": "file", "title": "Read report", "status": "completed"}},
+            {"type": "retrying", "payload": {"retry": 3}},
+            {"type": "assistant_delta", "delta": "hidden final response"},
+        ])
+        self.store.update(self.rid, status="completed", finished_at=now())
+        data = await self.response()
+        retry = next(i for i in data["items"] if i["kind"] == "retry")
+        self.assertEqual(retry["status"], "completed")
+        file = next(i for i in data["items"] if i["label"] == "Read report")
+        self.assertEqual(file["kind"], "file")
+        self.assertEqual(file["status"], "completed")
+
+
+if __name__ == "__main__":
+    unittest.main()

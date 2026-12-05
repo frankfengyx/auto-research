@@ -12,3 +12,7 @@ export interface Run { id: string; role?: string; agent_role?: string; status: s
 export interface Event { id?: string; type?: string; content?: string; message?: string; created_at?: string; [key: string]: unknown }
 export interface ProjectDetail { project: Project; messages: Message[]; artifacts: Artifact[]; decisions: Decision[]; runs: Run[]; references: Reference[]; events: Event[] }
 export interface Status { ready?: boolean; codex_available?: boolean; authenticated?: boolean; status?: string; message?: string; [key: string]: unknown }
+export type ActivityKind = 'stage' | 'tool' | 'command' | 'file' | 'web' | 'commentary' | 'plan' | 'retry'
+export type ActivityState = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'info'
+export interface ActivityItem { id: string; kind: ActivityKind; status: ActivityState; label: string; detail?: string; command?: string; exit_code?: number; started_at?: string; finished_at?: string }
+export interface RunActivityData { run_id: string; items: ActivityItem[]; updated_at: string | null; source: 'live' | 'history' | 'empty'; truncated: boolean; catching_up?: boolean }
