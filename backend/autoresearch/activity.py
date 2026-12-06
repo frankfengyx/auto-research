@@ -86,6 +86,22 @@ def _exit_code(item):
     return None
 
 
+def _job_result(item):
+    result = item.get("result") or {}
+    if not isinstance(result, dict):
+        return None
+    candidates = [result.get("structuredContent")]
+    for block in (result.get("content") or [])[:8]:
+        if isinstance(block, dict) and block.get("type") == "text" and len(block.get("text", "")) < 128 * 1024:
+            try:
+                candidates.append(json.loads(block["text"]))
+            except (ValueError, TypeError):
+                pass
+    return next((value for value in candidates if isinstance(value, dict)
+                 and isinstance(value.get("job_id"), str) and value.get("status") in
+                 {"running", "completed", "failed", "timed_out", "cancelled"}), None)
+
+
 def project_event(event: dict, root: Path) -> dict | None:
     """Allowlist protocol fields, not arbitrary payload/diagnostic rendering."""
     typ, method = event.get("type"), event.get("method", "")
@@ -139,7 +155,9 @@ def project_event(event: dict, root: Path) -> dict | None:
         detail = clean(action.get("query") or action.get("url") or "", root, 400) if isinstance(action, dict) else ""
     elif item_type == "mcpToolCall":
         kind, label, detail = "tool", clean(item.get("tool") or "Tool call", root, 100), ""
-        if item.get("server") == "autoresearch" and item.get("tool") == "execute":
+        if item.get("server") == "autoresearch" and item.get("tool") in {"execute", "job_status", "job_cancel"}:
+            if item.get("tool") != "execute" and not complete:
+                return None
             kind, label = "command", "Run command"
     else:
         # Includes reasoning, user messages, final answers, compaction, and
@@ -158,13 +176,26 @@ def project_event(event: dict, root: Path) -> dict | None:
         command = item.get("command") or (arguments.get("command") if isinstance(arguments, dict) else "")
         if isinstance(command, list):
             command = " ".join(str(arg) for arg in command)
-        activity["command"] = clean(command or "", root, 1600)
+        if command:
+            activity["command"] = clean(command, root, 1600)
         if isinstance(command, str):
             if re.search(r"\b(?:python3?|python\.exe)\b", command): activity["label"] = "Run Python"
             elif re.match(r"\s*(?:cat|head|tail|sed)\b", command): activity["label"] = "Read file"
             elif re.match(r"\s*(?:rg|grep|find|ls)\b", command): activity["label"] = "Search files"
     if code is not None:
         activity["exit_code"] = code
+    job = _job_result(item) if item.get("server") == "autoresearch" else None
+    if job:
+        if item.get("tool") == "execute":
+            activity["_replaces"] = activity["id"]
+        activity["id"] = "job:" + job["job_id"][:160]
+        activity["status"] = "failed" if job["status"] == "timed_out" else job["status"]
+        if activity["status"] == "running":
+            activity.pop("finished_at", None)
+            activity["started_at"] = at
+        if item.get("tool") != "execute":
+            activity.pop("command", None)
+            activity["_preserve_label"] = True
     return activity
 
 
@@ -198,6 +229,13 @@ class ActivityProjection:
         items = state["items"]
         update_only = item.pop("_update_only", False)
         preserve_kind = item.pop("_preserve_kind", False)
+        preserve_label = item.pop("_preserve_label", False)
+        replaces = item.pop("_replaces", None)
+        if replaces:
+            for previous in items:
+                if previous["id"] == replaces:
+                    previous["id"] = item["id"]
+
         # ACP updates can omit kind, including updates for hidden think tools.
         # An update must refer to a previously admitted public tool start.
         if update_only and not any(previous["id"] == item["id"] for previous in items):
@@ -206,6 +244,8 @@ class ActivityProjection:
             if previous["id"] == item["id"]:
                 if preserve_kind:
                     item["kind"] = previous["kind"]
+                if preserve_label:
+                    item["label"] = previous["label"]
                 if update_only and item.get("label") == "Tool call":
                     item["label"] = previous["label"]
                 item = {**previous, **item}

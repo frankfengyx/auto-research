@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PATTERNS = (
     ".gitignore", ".gitattributes", "LICENSE", "README*.md", "pytest.ini",
     ".github/workflows/*.yml", "backend/autoresearch/*.py",
-    "backend/requirements*.txt", "backend/requirements.lock",
+    "backend/autoresearch/workspace_templates/**/*.md", "backend/requirements*.txt", "backend/requirements.lock",
     "frontend/package*.json", "frontend/tsconfig.json", "frontend/index.html",
     "frontend/vite.config.ts", "frontend/playwright.config.ts",
     "frontend/src/**/*.ts", "frontend/src/**/*.tsx", "frontend/src/**/*.css",
@@ -57,7 +57,7 @@ def main():
     version = json.loads((ROOT / "frontend/package.json").read_text())["version"]
     if not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
         raise ValueError("Invalid package version")
-    name = f"auto-research-{version}-preview"
+    name = f"auto-research-{version}"
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
     archive = output / f"{name}.zip"

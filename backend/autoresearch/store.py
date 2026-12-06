@@ -151,15 +151,25 @@ class Store:
             "runtime": p["runtime"], "batch_runtime": p.get("batch_runtime"),
             "batch_requested_runtime": p.get("batch_requested_runtime"),
             "pipeline": p.get("pipeline", {}), "budget_used_steps": p["budget_used_steps"],
-            "max_steps": p["max_steps"], "max_minutes": p["max_minutes"],
+            "max_minutes": p.get("max_minutes"), "sessions": p.get("sessions", {}),
+            "workspace_version": p.get("workspace_version"),
             "run_seconds": p.get("run_seconds", 0), "updated_at": now(),
             "recent_runs": self.list("run", project_id)[-12:],
             "decisions": self.list("decision", project_id),
             "artifacts": self.list("artifact", project_id)[-20:],
-            "pending_message": p.get("pending_message"),
+            "pending_messages": [m["id"] for m in self.list("message", project_id) if m.get("delivery_status") == "queued"],
         }
         atomic_text(self.safe_path(project_id, "checkpoint.json"), json.dumps(checkpoint, ensure_ascii=False, indent=2))
         return checkpoint
+
+    def migrate_projects(self) -> None:
+        for p in self.list("project"):
+            if p.get("workspace_version") == 1:
+                continue
+            # Retain the old controller state as history, never execute it again.
+            self.update(p["id"], workspace_version=1, sessions={}, max_minutes=None,
+                        legacy_limits={"max_steps": p.get("max_steps"), "max_minutes": p.get("max_minutes")},
+                        status="idle" if p.get("status") == "waiting_decision" else p.get("status", "idle"))
 
     def recover(self) -> None:
         for p in self.list("project"):
@@ -167,6 +177,9 @@ class Store:
             for r in running:
                 self.update(r["id"], status="interrupted", finished_at=now(),
                             error=self.text(p["id"], "服务重启，原运行是否完成尚未确认；不会自动重跑。"))
+            for m in self.list("message", p["id"]):
+                if m.get("delivery_status") == "processing":
+                    self.update(m["id"], delivery_status="interrupted")
             if p["status"] == "running" or running:
                 self.update(p["id"], status="interrupted", pause_requested=True)
                 self.message(p["id"], "assistant", self.text(p["id"], "服务已恢复。原任务标记为中断，未自动重跑；继续时会先核对历史产物。"), agent_role="lead")

@@ -16,3 +16,8 @@ export type ActivityKind = 'stage' | 'tool' | 'command' | 'file' | 'web' | 'comm
 export type ActivityState = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'info'
 export interface ActivityItem { id: string; kind: ActivityKind; status: ActivityState; label: string; detail?: string; command?: string; exit_code?: number; started_at?: string; finished_at?: string }
 export interface RunActivityData { run_id: string; items: ActivityItem[]; updated_at: string | null; source: 'live' | 'history' | 'empty'; truncated: boolean; catching_up?: boolean }
+
+export interface WorkspaceFile { path: string; name: string; size: number; mime_type: string; mtime: string | number; category: string; editable: boolean }
+export interface FileContent { path: string; text: string | null; sha256: string | null; mime_type: string; size: number; previewable: boolean; editable: boolean; deleted?: boolean; version?: FileVersion }
+export interface FileVersion { id: string; sha256: string | null; size: number; created_at: string; actor: string; run_id: string | null; deleted: boolean }
+export interface ProjectPreferences { mode: 'autonomous' | 'collaborative'; max_minutes: number | null }

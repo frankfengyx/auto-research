@@ -48,7 +48,7 @@ for line in sys.stdin:
  if method=='session/cancel':
   (ROOT/'cancelled').write_text('yes');continue
  rid=msg['id']
- if method=='initialize':send({'id':rid,'result':{'protocolVersion':1,'agentInfo':{'name':'test-agent','version':'2.9.0'}}})
+ if method=='initialize':send({'id':rid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':MODE.startswith('load_')},'agentInfo':{'name':'test-agent','version':'2.9.0'}}})
  elif method=='session/new':
   if MODE=='unauth':send({'id':rid,'error':{'code':-32000,'message':'Authentication required'}})
   else:
@@ -56,6 +56,12 @@ for line in sys.stdin:
    if MODE=='legacy':value['models']={'currentModelId':selected,'availableModels':[{'modelId':selected,'name':'Default'},{'modelId':'provider/alternate','name':'Alternate'}]}
    else:value['configOptions']=options()
    send({'id':rid,'result':value})
+ elif method=='session/load':
+  if MODE=='load_missing':send({'id':rid,'error':{'code':-32000,'message':'Session not found'}})
+  elif MODE=='load_auth':send({'id':rid,'error':{'code':-32000,'message':'Authentication required'}})
+  else:
+   send({'method':'session/update','params':{'sessionId':params['sessionId'],'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'OLD REPLAY'}}}})
+   send({'id':rid,'result':{'configOptions':options(),'modes':{'availableModes':[{'id':'default','name':'Manual'}]}}})
  elif method=='session/set_mode':send({'id':rid,'result':{}})
  elif method=='session/set_model':
   selected=params['modelId'];send({'id':rid,'result':{}})
@@ -121,7 +127,7 @@ class ExternalRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_model_protocol_is_supported(self):
         result = await self.run_agent(self.runner("legacy", runtime={"model":"provider/alternate"}))
         self.assertIsNone(result.error)
-        self.assertEqual(self.events[0]["payload"]["resolved_runtime"]["model"], "provider/alternate")
+        self.assertEqual(next(e for e in self.events if e["type"] == "started")["payload"]["resolved_runtime"]["model"], "provider/alternate")
 
     async def test_unknown_model_and_effort_are_not_silently_ignored(self):
         for runtime in ({"model":"does-not-exist"}, {"effort":"unsupported"}):
@@ -148,12 +154,35 @@ class ExternalRunnerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result["ready"])
                 self.assertIn("not found", result["error"])
 
-    async def test_readonly_role_denies_actual_write_and_execution(self):
-        for mode in ("write", "approval"):
+    async def test_researcher_can_write_without_artificial_role_restrictions(self):
+        result = await self.run_agent(self.runner("write"), role="researcher")
+        self.assertIsNone(result.error)
+        self.assertEqual((self.workspace / "result.txt").read_text(), "created")
+
+    async def test_existing_session_uses_load_and_does_not_replay_old_text(self):
+        result = await self.run_agent(self.runner("load_success"), thread_id="test-session")
+        self.assertIsNone(result.error)
+        self.assertEqual(result.session_continuity, "resumed")
+        self.assertEqual(json.loads(result.text), {"answer": "ok"})
+        self.assertNotIn("OLD REPLAY", json.dumps(self.events))
+        calls = [json.loads(l) for l in (self.root / "protocol.jsonl").read_text().splitlines()]
+        self.assertNotIn("session/new", [m.get("method") for m in calls])
+
+    async def test_missing_and_unsupported_load_are_honest_context_reconstruction(self):
+        for mode in ("success", "load_missing"):
             with self.subTest(mode=mode):
-                result = await self.run_agent(self.runner(mode))
-                self.assertIn("blocked:", result.error)
-                self.assertFalse((self.workspace / "result.txt").exists())
+                result = await self.run_agent(self.runner(mode), thread_id="old-session")
+                self.assertIsNone(result.error)
+                self.assertEqual(result.session_continuity, "recreated")
+                calls = [json.loads(l) for l in (self.root / "protocol.jsonl").read_text().splitlines()]
+                prompt = [m for m in calls if m.get("method") == "session/prompt"][-1]
+                self.assertIn(".autoresearch/context.json", str(prompt))
+
+    async def test_load_auth_error_does_not_create_a_duplicate_session(self):
+        result = await self.run_agent(self.runner("load_auth"), thread_id="old-session")
+        self.assertIn("Authentication", result.error)
+        calls = [json.loads(l) for l in (self.root / "protocol.jsonl").read_text().splitlines()]
+        self.assertFalse(any(m.get("method") in {"session/new", "session/prompt"} for m in calls))
 
     async def test_worker_can_write_but_cannot_escape(self):
         result = await self.run_agent(self.runner("write"), role="worker")
@@ -190,14 +219,16 @@ class ExternalRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_qwen_command_disables_native_execution_and_uses_one_executor(self):
         runner = self.runner(cls=QwenRunner)
         async with runner.launch(self.workspace, "worker", False) as (command, env, servers):
-            self.assertIn("--bare", command)
+            self.assertNotIn("--bare", command)
             self.assertNotIn("--yolo", command)
             self.assertIn("run_shell_command", command[command.index("--exclude-tools") + 1])
             config = json.loads(command[command.index("--mcp-config") + 1])
             self.assertEqual(list(config["mcpServers"]), ["autoresearch"])
-            self.assertTrue(Path(env["QWEN_RUNTIME_DIR"]).is_dir())
+            self.assertNotIn("--chat-recording=false", command)
+            self.assertNotIn("skill", command[command.index("--exclude-tools") + 1].split(","))
+            self.assertNotIn("--allowed-mcp-server-names", command)
 
-    async def test_kimi_config_is_minimal_private_and_oauth_storage_is_shared(self):
+    async def test_kimi_native_home_configuration_and_sessions_are_preserved(self):
         source = self.root / "kimi-source"
         source.mkdir()
         credentials = source / "credentials"
@@ -209,13 +240,11 @@ class ExternalRunnerTests(unittest.IsolatedAsyncioTestCase):
             async with runner.launch(self.workspace, "lead", True) as (command, env, servers):
                 home = Path(env["KIMI_CODE_HOME"])
                 cfg = tomllib.loads((home / "config.toml").read_text())
-                self.assertEqual(cfg["hooks"], [])
-                self.assertNotIn("Bash", cfg["tools"]["enabled"])
-                self.assertIn("WebSearch", cfg["tools"]["enabled"])
+                self.assertEqual(home, source.resolve())
+                self.assertEqual(cfg["hooks"][0]["command"], "must-not-run")
+                self.assertNotIn("tools", cfg)
                 self.assertEqual((home / "credentials").resolve(), credentials.resolve())
-                self.assertEqual((home / "config.toml").stat().st_mode & 0o777, 0o600)
-                self.assertEqual(home.stat().st_mode & 0o777, 0o700)
-            self.assertFalse(home.exists())
+            self.assertTrue(home.exists())
             self.assertIn("must-not-run", (source / "config.toml").read_text())
 
     def test_symlink_and_parent_swap_do_not_redirect_host_write(self):

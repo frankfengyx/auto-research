@@ -1,1 +1,1 @@
-"""A local research workspace with durable, bounded Codex tasks."""
+"""A persistent research workspace for native coding agents."""

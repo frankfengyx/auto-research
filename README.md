@@ -2,9 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A local, conversation-first research workspace.
-
-**Early preview:** for small, bounded research tasks on your own machine. Choose **Codex, Qwen Code, Kimi Code, or WorkBuddy** as the agent.
+A local, conversation-first research workspace. Work with **Codex, Qwen Code, Kimi Code, or WorkBuddy** in a continuing conversation, with research files beside the chat.
 
 ## Install with your agent
 
@@ -18,7 +16,7 @@ Your agent follows [the installation guide](docs/INSTALL_WITH_AGENT.md) to set u
 
 ## Quick start
 
-Requirements: Python **3.11+**, npm, and one supported CLI with an account configured locally. **Node.js 22.19+ is recommended** for all four choices; the UI alone requires Node.js 20+. macOS has been tested; Linux is a trial target. Native Windows is not supported by the launch scripts.
+Requirements: Python **3.11+**, npm, and one supported CLI with an account configured locally. **Node.js 22.19+ is recommended** for all four choices; the UI alone requires Node.js 20+. Execution support depends on the operating system and runtime; see [the runtime guide](docs/RUNTIMES.md). Native Windows is not supported by the launch scripts.
 
 1. Install and sign in to **one** agent using [the runtime guide](docs/RUNTIMES.md). Existing installations can be reused.
 2. Clone or download this repository, open its folder in a terminal, and run:
@@ -30,20 +28,25 @@ Requirements: Python **3.11+**, npm, and one supported CLI with an account confi
 
 3. Open **http://127.0.0.1:8000**. Create a project, select an agent and model, add references, and describe your task. Use **中文 / EN** to change the interface language. The optional demo never calls a model.
 
-## What you can try
+## Working on research
 
-- Planning, small local experiments, independent review, and evidence-linked reports in separate agent sessions.
-- Collaborative decisions or autonomous progress within a time and step budget.
-- Agent and model settings saved per project. Changes during a run apply to the **next round**; run history records the model actually reported by the agent.
-- Pause, cancel, and return to the same project with its records preserved.
+The agent chooses methods, tools, experiments and useful checks from your goal. There is no required sequence of research stages, review approval, or output schema. Autonomous mode asks it to continue the requested work; collaborative mode asks it to involve you according to your preferences. Explicit instructions and scope limits still apply.
 
-Model choices come from the selected CLI's detected configuration or model catalog. Reasoning effort appears only where supported. Qwen Code currently uses local/uploaded materials without WebSearch. You do not need to install every agent or configure a separate application API key.
+The center remains a conversation. Open files from the left to inspect them on the right; editable text files can be saved with conflict detection and version history. The file tree reflects actual project files, including code, results and existing materials.
 
-For a tiny no-GPU example, upload `examples/context-selection/benchmark.py` and follow [the sample prompt](examples/context-selection/quickstart.txt). It is a synthetic workflow check, not a research benchmark. Real tasks use the selected agent's account allowance. The three new agent integrations have no real-account model-call validation yet.
+- `skills/research/SKILL.md` is an editable starting point for research methods. You can change or remove it.
+- `memory/user.md` holds your own experience and preferences; `memory/agent.md` is for occasional, durable lessons with useful evidence paths. Routine progress does not need to become memory.
+- `RESEARCH.md` is an optional project note. Existing references, outputs and failed attempts stay available.
+
+New messages sent during a run queue for the next turn. Agent/model changes also apply to the next turn. Native sessions are reused where supported; when a new session is needed, the agent receives paths to the saved conversation and project records. Pause interrupts the current turn. After a pause or service restart, explicitly continue when ready; the app does not automatically replay work or take over external training processes.
+
+Model choices come from the selected CLI's detected configuration or model catalog; reasoning effort appears only where supported. Runtime tools and session support differ—see [Runtime setup](docs/RUNTIMES.md). You do not need to install every agent or configure a separate application API key.
+
+For a tiny no-GPU example, upload `examples/context-selection/benchmark.py` and follow [the sample prompt](examples/context-selection/quickstart.txt). It is a synthetic execution check, not a research benchmark. Real tasks use the selected agent's account allowance. Qwen Code, Kimi Code and WorkBuddy integrations have protocol tests but have not yet been validated with real-account model calls.
 
 ## Configuration
 
-The default budget is 20 minutes and 8 agent steps per request batch. Local data stays in `data/`, which is excluded from the source release.
+New projects have no application-imposed step count or default turn time limit. An optional time limit can be set in project preferences; it applies to subsequent turns. Local data stays in `data/`, which is excluded from the source release. Updating the application preserves existing projects and their records.
 
 | Optional environment variable | Purpose |
 |---|---|
@@ -52,6 +55,6 @@ The default budget is 20 minutes and 8 agent steps per request batch. Local data
 
 For CLI paths, supported versions, and local execution requirements, see [Runtime setup](docs/RUNTIMES.md).
 
-The service listens on localhost; for a server, use `ssh -L 8000:127.0.0.1:8000 user@server`. This preview is single-user and does not manage detached training jobs, GPU clusters, or cross-project memory. Restarting preserves research records but does not resume a training process automatically.
+The service is single-user and listens on localhost; for a server, use `ssh -L 8000:127.0.0.1:8000 user@server`. Process cleanup and research-session continuity do not provide a cluster scheduler or automatic training recovery after a service or machine restart.
 
 [Development and tests](docs/DEVELOPMENT.md) · [MIT license](LICENSE)

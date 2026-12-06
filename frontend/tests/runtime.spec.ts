@@ -20,7 +20,8 @@ async function fixture(page: Page, running = false) {
     const body = req.postData() ? req.postDataJSON() : null
     requests.push({ method: req.method(), path, body })
     let result: unknown
-    if (path === '/api/runtimes') result = { runtimes: catalog }
+    if (path.endsWith('/files')) result = { files: [], truncated: false }
+    else if (path === '/api/runtimes') result = { runtimes: catalog }
     else if (path === '/api/projects' && req.method() === 'GET') result = [project]
     else if (path === '/api/projects' && req.method() === 'POST') { project = { ...project, ...body }; result = project }
     else if (path.endsWith('/runtime') && req.method() === 'PATCH') { project = { ...project, runtime: body }; result = project }

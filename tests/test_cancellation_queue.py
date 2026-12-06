@@ -16,7 +16,7 @@ class BlockingRunner:
         self.interrupted = []
 
     async def run(self, *, cwd, **kwargs):
-        project_id = json.loads((cwd / "project_context.json").read_text())["project"]["id"]
+        project_id = json.loads((cwd / ".autoresearch/context.json").read_text())["project"]["id"]
         self.started.append(project_id)
         try:
             # Deliberately never release a slot unless its own task is cancelled.

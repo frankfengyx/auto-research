@@ -7,12 +7,31 @@ import signal
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from autoresearch.runner import _AppServer
 
 
 @unittest.skipUnless(os.name == "posix", "tests POSIX owned process groups")
 class AppServerCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_darwin_zombie_group_denial_is_retried_until_reaped(self):
+        server = _AppServer("unused", Path("."), 2)
+        server.process = SimpleNamespace(pid=12345)
+        with patch("autoresearch.runner.sys.platform", "darwin"), patch("autoresearch.runner.os.killpg", side_effect=[PermissionError(1, "zombie-only group"), ProcessLookupError(3, "reaped")]) as send:
+            self.assertFalse(await server.signal_owned_group(signal.SIGTERM))
+            self.assertEqual(send.call_count, 2)
+            self.assertTrue(all(call.args == (12345, signal.SIGTERM) for call in send.call_args_list))
+
+    async def test_persistent_or_non_darwin_group_denials_remain_errors(self):
+        server = _AppServer("unused", Path("."), 2)
+        server.process = SimpleNamespace(pid=12345)
+        for platform, attempts in (("darwin", 11), ("linux", 1)):
+            with self.subTest(platform=platform), patch("autoresearch.runner.sys.platform", platform), patch("autoresearch.runner.os.killpg", side_effect=PermissionError(1, "denied")) as send:
+                with self.assertRaises(PermissionError):
+                    await server.signal_owned_group(signal.SIGKILL)
+                self.assertEqual(send.call_count, attempts)
+
     async def test_exited_leader_still_stops_mcp_and_its_separate_worker_group(self):
         with tempfile.TemporaryDirectory(prefix="autoresearch-group-cleanup-") as directory:
             root = Path(directory)

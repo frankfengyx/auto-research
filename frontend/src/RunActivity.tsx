@@ -6,7 +6,7 @@ import type { TranslationKey, Translator } from './i18n'
 import type { ActivityItem, ActivityState, Run, RunActivityData } from './types'
 
 const live = (run: Run) => ['running', 'queued', 'pending'].includes(run.status)
-const roles: Record<string, TranslationKey> = { lead: 'role.lead', worker: 'role.worker', reviewer: 'role.reviewer' }
+const roles: Record<string, TranslationKey> = { researcher: 'role.researcher', lead: 'role.lead', worker: 'role.worker', reviewer: 'role.reviewer' }
 const stages: Record<string, TranslationKey> = { intake: 'stage.intake', ideas: 'stage.ideas', plan: 'stage.plan', pilot: 'stage.pilot', experiment: 'stage.experiment', full: 'stage.experiment', report: 'stage.report' }
 const kinds: Record<ActivityItem['kind'], TranslationKey> = {
   stage: 'activity.stage', tool: 'activity.tool', command: 'activity.command', file: 'activity.file',

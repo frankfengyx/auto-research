@@ -13,7 +13,6 @@ import tempfile
 import httpx
 
 from autoresearch.app import create_app
-from autoresearch.workflow import object_schema, STRING
 
 
 class BurstRunner:
@@ -93,7 +92,7 @@ class WorkflowEventIOTests(unittest.IsolatedAsyncioTestCase):
                     health_checks_during_stream += 1
         with slow_event_writes(), patch.object(app.state.store, "update", delayed_update):
             health = asyncio.create_task(heartbeat())
-            run, _ = await engine.run(pid, "lead", "intake", "fixture", object_schema({"summary": STRING}))
+            run = await engine.run_turn(pid, [app.state.store.message(pid, "user", "fixture")])
             await health
         lines = app.state.store.safe_path(pid, f"logs/{run['id']}.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["sequence"] for line in lines], list(range(runner.count)))
@@ -118,7 +117,7 @@ class WorkflowEventIOTests(unittest.IsolatedAsyncioTestCase):
         with slow_event_writes(delay=0, entered=entered, release=release), \
              patch.object(app.state.store, "update", record_update):
             try:
-                task = asyncio.create_task(engine.run(pid, "lead", "intake", "fixture", object_schema({"summary": STRING})))
+                task = asyncio.create_task(engine.run_turn(pid, [app.state.store.message(pid, "user", "fixture")]))
                 self.assertTrue(await asyncio.to_thread(entered.wait, 2))
                 task.cancel()
                 await asyncio.sleep(.03)
@@ -151,8 +150,8 @@ class WorkflowEventIOTests(unittest.IsolatedAsyncioTestCase):
                 raise OSError("fixture log storage unavailable")
             return original(path, *args, **kwargs)
         with patch.object(Path, "open", fail_log):
-            with self.assertRaisesRegex(OSError, "fixture log storage unavailable"):
-                await engine.run(pid, "lead", "intake", "fixture", object_schema({"summary": STRING}))
+            with self.assertRaisesRegex(RuntimeError, "fixture log storage unavailable"):
+                await engine.run_turn(pid, [app.state.store.message(pid, "user", "fixture")])
         run = app.state.store.list("run", pid)[0]
         self.assertEqual(run["status"], "failed")
         self.assertIn("fixture log storage unavailable", run["error"])

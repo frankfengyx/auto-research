@@ -64,6 +64,24 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("finished_at", command)
         self.assertNotIn("PRIVATE_OUTPUT", json.dumps(data))
 
+    async def test_long_command_rpc_completion_does_not_claim_job_completed(self):
+        start = event({"type": "mcpToolCall", "id": "launch", "server": "autoresearch", "tool": "execute",
+                       "arguments": {"command": "python3 experiment.py"}}, False)
+        def receipt(ident, tool, status, code=None):
+            return event({"type": "mcpToolCall", "id": ident, "server": "autoresearch", "tool": tool,
+                          "result": {"content": [{"type": "text", "text": json.dumps({"job_id": "job_example",
+                            "status": status, "exitStatus": {"exitCode": code}})}]}})
+        for item in (start, receipt("launch", "execute", "running")):
+            self.projector.publish(self.pid, self.rid, item, 1)
+        data = await self.response()
+        assert len(data["items"]) == 2
+        assert data["items"][1]["status"] == "running"
+        self.projector.publish(self.pid, self.rid, receipt("poll", "job_status", "completed", 0), 2)
+        data = await self.response()
+        assert len(data["items"]) == 2
+        assert data["items"][1]["status"] == "completed"
+        assert data["items"][1]["command"] == "python3 experiment.py"
+
     async def test_hidden_reasoning_final_json_deltas_and_credentials_are_not_public(self):
         secret = "TEST_CREDENTIAL_123"
         command = f'OPENAI_API_KEY="{secret}" python3 {self.root}/workspace/test.py --password {secret} /root/private/file https://user:{secret}@example.com/test?token={secret}'

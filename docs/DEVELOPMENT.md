@@ -1,6 +1,6 @@
 # Development
 
-Python/FastAPI/SQLite backend, React/TypeScript/Vite frontend. Codex uses app-server stdio; Qwen Code, Kimi Code and WorkBuddy use ACP adapters. Install and authenticate only one research agent; see [runtime versions and setup](RUNTIMES.md). Python 3.11+ is required, and Node.js 22.19+ is recommended (UI build: 20+).
+Python/FastAPI/SQLite backend, React/TypeScript/Vite frontend. Codex uses app-server stdio; Qwen Code, Kimi Code and WorkBuddy use ACP adapters. Install and authenticate one research agent; see [runtime versions and setup](RUNTIMES.md). Python 3.11+ is required, and Node.js 22.19+ is recommended (UI build: 20+).
 
 ```bash
 ./scripts/setup.sh
@@ -8,9 +8,39 @@ Python/FastAPI/SQLite backend, React/TypeScript/Vite frontend. Codex uses app-se
 ./scripts/dev.sh
 ```
 
-Development UI: http://127.0.0.1:5173. API: http://127.0.0.1:8000. The launcher stops the processes it starts when you exit. Keep one backend process per data directory.
+Development UI: http://127.0.0.1:5173. API: http://127.0.0.1:8000. The launcher stops the processes it starts when you exit. Keep one backend process per data directory; do not use multiple uvicorn workers against it.
 
-`GET /api/runtimes` exposes detected agents and model catalogs; `?refresh=true` bypasses the discovery cache without sending a model request. Upstream CLIs may still create installation or session metadata during probing. Projects store preferred `runtime` settings. A batch fixes `batch_runtime`; changing preferences via `PATCH /api/projects/{id}/runtime` affects the next round, without resetting budgets or pending decisions. Runs retain requested and actually reported settings separately.
+## Responsibility boundaries
+
+`workflow.py` manages conversation turns, queued messages, runtime selection, cancellation and saved context. It does not prescribe research stages, scientific approval, fixed agent roles or structured model responses. The agent determines how to investigate the user's goal and may use its native planning, skills and subagents. Collaborative/autonomous mode is guidance about user involvement, not a backend gate.
+
+Each project retains a native session ID per runtime. Codex resumes its thread; ACP uses session loading where the runtime supports it. An unsupported or missing session can be recreated using `.autoresearch/context.json`, `.autoresearch/conversation.md` and the actual project files. A session error is not a reason to silently discard context; authentication and network errors remain errors. The run records whether continuity was resumed or recreated. This is conversation continuity, not automatic recovery of an external training process.
+
+`GET /api/runtimes` exposes detected agents and model catalogs; `?refresh=true` bypasses the discovery cache without sending a model request. Upstream CLIs may create installation or session metadata. Projects store preferred `runtime` settings. `PATCH /api/projects/{id}/runtime` affects the next turn; an active turn retains its chosen configuration. Runs retain requested and actually reported settings separately.
+
+New projects default to autonomous guidance without a fixed step budget or turn timeout. `max_minutes` is an optional per-turn limit, selected explicitly in project settings. Settings changes apply to subsequent turns. Messages arriving during a turn are queued. Pause/cancel interrupts the active turn; server startup preserves interrupted records and waits for an explicit continuation. The application does not replay an uncertain experiment automatically.
+
+## Files and memory
+
+The agent's working directory is `data/projects/<id>/`. SQLite stores project/message/run metadata; ordinary files hold research content. Existing references, artifacts, logs, and prior failures are preserved when upgrading. `checkpoint.json` remains a readable summary, not the only source of research evidence.
+
+```text
+data/research.sqlite3
+data/projects/<id>/references/          uploaded originals
+data/projects/<id>/skills/research/     editable starter SKILL.md
+data/projects/<id>/memory/user.md       user-maintained experience
+data/projects/<id>/memory/agent.md      selective durable lessons
+data/projects/<id>/RESEARCH.md          optional project note
+data/projects/<id>/.autoresearch/       conversation/context for continuity
+data/projects/<id>/logs/                runtime events
+data/projects/<id>/artifacts/           existing registered outputs
+data/projects/<id>/workspace/           existing experiment files
+data/history/<id>/                     text versions outside agent cwd
+```
+
+`WorkspaceService` initializes the starter files once. User edits or deletion do not trigger replacement. The starter skill recommends useful research methods and selective memory, with no mandatory sequence, format, number of memories or quality gate. These files can be edited in the UI; memory is a pointer to durable lessons and evidence, not a replacement for original data.
+
+The file API lists actual project files, skips internal/dependency directories and refuses symlink traversal. Editable UTF-8 text is limited to 2 MiB. Saves use an expected SHA-256 to detect conflicts; a missing hash means create-only. UI saves retain text versions; before/after-turn capture also records changes to skills, memory and `RESEARCH.md`. It does not copy every large experiment output into history. Use project-relative Markdown links such as `[Results](workspace/results.json)` to open files in the side viewer.
 
 ## Checks
 
@@ -21,22 +51,19 @@ npm run build
 npm run test:e2e
 ```
 
-Browser checks need the development servers running. They use local Chrome on macOS, `CHROME_BIN` if specified, or Playwright Chromium (`npx playwright install chromium`). They do not call a model: runtime-selection checks intercept their APIs, while demo and reference checks use a test service. Use a separate data directory for browser QA. Unit, protocol and workflow tests use explicit fixtures, not scientific results. Check the current output rather than relying on a fixed test count.
+Browser checks need a test service running and a separate data directory. They use local Chrome on macOS, `CHROME_BIN` if specified, or Playwright Chromium (`npx playwright install chromium`). Unit, protocol and workflow tests use explicit fixtures and do not establish scientific results. Check current test output rather than a fixed test count.
 
-To opt into a real Codex call: `.venv/bin/python tests/live_codex_smoke.py --run-live` from the repository root. This consumes Codex usage and writes its synthetic baseline evidence under `test-results/`. Codex catalog discovery has been checked against a real CLI; the new Qwen Code, Kimi Code and WorkBuddy runners have no real-account model-call validation; protocol or catalog checks alone do not establish that a model call will succeed.
+To opt into a real Codex call against a running service: `.venv/bin/python tests/live_codex_smoke.py --run-live` from the repository root. This consumes account usage, creates a small project, and prints its project/run/file identifiers for inspection. Verify the actual saved measurements and report; a completed turn alone is not a validated experiment. Qwen Code, Kimi Code and WorkBuddy have protocol tests, but no real-account model-call validation in this release.
 
-## Source package
+## Execution and packaging
+
+Native session configuration and tool capabilities vary by runtime. The application retains supported native tools and skills; controlled command execution is used where required by the platform. Missing required sandbox support blocks execution rather than silently granting unrestricted access. The runtime's model-service connection is separate from the local command sandbox. See [RUNTIMES.md](RUNTIMES.md) for exact capabilities, long-command handling and operating-system requirements.
+
+The service is single-user and listens on localhost. For remote use, forward its port over SSH. Closing a browser does not stop research, but service shutdown interrupts owned work. Files and conversation survive; continuing requires checking actual process state, not assuming a training job survived.
 
 ```bash
+python3 scripts/package.py --list
 python3 scripts/package.py
 ```
 
-This creates a source ZIP and SHA-256 file in `dist/`, using an explicit file allowlist. It excludes research notes, reference repositories, accounts, local configuration, run data, installed dependencies and build caches. Users build the UI with `setup.sh` after extracting it.
-
-## Runtime boundaries
-
-SQLite is canonical. Project checkpoints are derived files. Model sessions are fresh; review snapshots contain the relevant references and evidence. Codex may still load its global AGENTS instructions; fresh sessions do not imply complete filesystem read isolation.
-
-Scheduling stays in the backend. Codex uses its native permission controls. The other adapters route local commands through a platform-controlled sandbox: macOS `sandbox-exec` or usable Linux `bwrap`, scoped workspace writes and no command network access. Model-service requests remain outside that command sandbox. A missing sandbox blocks experiments; it must not trigger unrestricted fallback. These controls are not complete filesystem read isolation, and Linux research execution is not yet verified end to end.
-
-Tool capabilities differ by agent. Qwen Code runs with `--bare` and reports `capabilities.web=false`; this integration has no WebSearch and uses uploaded/local research materials. WorkBuddy integration runs the `codebuddy` CLI, not the desktop application. Detached compute jobs and multi-user hosting remain out of scope. Do not run multiple uvicorn workers against one data directory.
+The packager checks an explicit allowlist for symlinks, personal paths and recognizable credentials, then creates a source ZIP and SHA-256 file in `dist/`. Research notes, reference repositories, accounts, run data, installed dependencies and build caches are excluded. Users build the UI with `setup.sh` after extraction.

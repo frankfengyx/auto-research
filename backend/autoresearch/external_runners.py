@@ -7,45 +7,31 @@ The archived Python kimi-cli/Wire protocol is deliberately not used.
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
-import tempfile
 import tomllib
 
-from .acp_transport import AcpClient, AcpError, AcpRunner, safe_error
+from .acp_transport import AcpClient, AcpError, AcpRunner
 
 
-# These are built-in tool identifiers in the reviewed Qwen 0.29.4 source. Bare
-# mode disables discovery (hooks, extensions, skills, memory, other MCP servers).
-# Nondelegated mutation/execution tools are removed, not merely disapproved.
-QWEN_DISABLED = [
-    "exec", "run_shell_command", "todo_write", "save_memory", "manage_memory", "search_memory",
-    "agent", "skill", "exit_plan_mode", "enter_plan_mode", "image_gen", "lsp", "ask_user_question",
-    "cron_create", "cron_list", "cron_delete", "autofix_pr", "loop_wakeup", "create_sub_session",
-    "list_agents", "task_stop", "task_create", "task_update", "task_list", "team_create", "team_delete",
-    "team_plan_approval", "request_shutdown", "send_message", "monitor", "notebook_edit", "tool_call",
-    "tool_search", "read_mcp_resource", "advisor", "enter_worktree", "exit_worktree", "workflow",
-    "artifact", "record_artifact", "record_source", "report_findings", "get_goal", "update_goal",
-    "omni_downsample_image", "omni_downscale_video", "omni_downsample_audio", "omni_extract_keyframes",
-    "omni_extract_audio", "omni_clip_video", "omni_convert_image", "omni_transcribe_audio", "omni_clip_image",
-    "omni_clip_audio", "omni_caption_image", "omni_caption_audio", "omni_ocr_image",
-    "omni_understand_video_segments", "omni_recall_media_memory", "propose_goal", "zoom_image",
-]
+# Qwen does not delegate its native shell to the ACP client. Replace only that
+# shell with the project-confined MCP executor; retain native planning, skills,
+# memory, subagents and configured connectors.
+QWEN_DISABLED = ["exec", "run_shell_command"]
 
 
 class QwenClient(AcpClient):
     def permission(self, params: dict) -> bool:
         call = params.get("toolCall") or {}
-        # The only allowed external tool is our locally supplied executor. Its
-        # own server validates cwd/background flags and requires the OS sandbox.
+        # These exact names refer to our sandboxed, platform-owned executor.
         names = [call.get("title"), call.get("toolName"), (call.get("_meta") or {}).get("toolName")]
-        if any(n in {"autoresearch__execute", "mcp__autoresearch__execute", "execute (autoresearch)"} for n in names):
-            return self.role == "worker"
+        allowed = {name for tool in ("execute", "job_status", "job_cancel") for name in
+                   (f"autoresearch__{tool}", f"mcp__autoresearch__{tool}", f"{tool} (autoresearch)")}
+        if any(n in allowed for n in names):
+            return True
         return super().permission(params)
 
 
@@ -72,51 +58,29 @@ class QwenRunner(AcpRunner):
         return result
 
     def capabilities(self) -> dict:
-        return {**super().capabilities(), "web": False,
-                "shell_transport": "platform-owned MCP foreground executor",
-                "structured_output": False, "customizations": "bare mode"}
+        return {**super().capabilities(), "web": True,
+                "shell_transport": "platform-owned MCP managed jobs",
+                "structured_output": False, "customizations": "native configuration"}
 
     @asynccontextmanager
     async def launch(self, cwd: Path, role: str, allow_web: bool):
-        disabled = [*QWEN_DISABLED, "web_search", "web_fetch"]
-        if role != "worker":
-            disabled.extend(["edit", "write_file"])
-        command = [self.binary, "--acp", "--bare", "--approval-mode", "default",
-                   "--advisor", "off", "--extensions", "none",
-                   "--exclude-tools", ",".join(disabled), "--chat-recording=false"]
+        disabled = [*QWEN_DISABLED]
+        if not allow_web:
+            disabled.extend(["web_search", "web_fetch"])
+        command = [self.binary, "--acp", "--approval-mode", "default",
+                   "--exclude-tools", ",".join(disabled)]
         env = self.child_environment()
-        servers = []
-        if role == "worker":
-            executor = Path(__file__).with_name("runner_mcp.py")
-            # No inherited connector configuration is forwarded. trust applies
-            # only to this one platform-owned, independently confined tool.
-            mcp = {"mcpServers": {"autoresearch": {"command": sys.executable,
-                "args": [str(executor), str(cwd)], "trust": True,
-                "env": {"PYTHONPATH": str(Path(__file__).resolve().parents[1])}}}}
-            command.extend(["--mcp-config", json.dumps(mcp), "--allowed-mcp-server-names", "autoresearch"])
-        with tempfile.TemporaryDirectory(prefix="autoresearch-qwen-runtime-") as directory:
-            env["QWEN_RUNTIME_DIR"] = directory
-            yield command, env, servers
-
-
-def _toml_value(value) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, (int, float)):
-        return repr(value)
-    if isinstance(value, list):
-        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
-    if isinstance(value, dict):
-        return "{ " + ", ".join(json.dumps(k) + " = " + _toml_value(v) for k, v in value.items() if v is not None) + " }"
-    raise AcpError("Unsupported value in local model configuration")
-
-
-def write_private_config(path: Path, config: dict) -> None:
-    text = "\n".join(json.dumps(key) + " = " + _toml_value(value) for key, value in config.items()) + "\n"
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
-        file.write(text)
+        env["AUTORESEARCH_ALLOW_WEB"] = "1" if allow_web else "0"
+        executor = Path(__file__).with_name("runner_mcp.py")
+        mcp_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        for key in ("AUTORESEARCH_EXECUTION_BACKEND", "AUTORESEARCH_SANDBOX_READ_ROOTS",
+                    "AUTORESEARCH_COMMAND_TIMEOUT_SECONDS"):
+            if key in env:
+                mcp_env[key] = env[key]
+        mcp = {"mcpServers": {"autoresearch": {"command": sys.executable,
+            "args": [str(executor), str(cwd)], "trust": True, "env": mcp_env}}}
+        command.extend(["--mcp-config", json.dumps(mcp)])
+        yield command, env, []
 
 
 class KimiClient(AcpClient):
@@ -138,8 +102,8 @@ class KimiRunner(AcpRunner):
         self.model_metadata: dict = {}
 
     def capabilities(self) -> dict:
-        return {**super().capabilities(), "web": True, "customizations": "temporary controlled Kimi home",
-                "credentials": "configured providers; shared OAuth credential storage"}
+        return {**super().capabilities(), "web": True, "customizations": "native Kimi home",
+                "credentials": "configured native providers and credential storage"}
 
     @asynccontextmanager
     async def launch(self, cwd: Path, role: str, allow_web: bool):
@@ -148,56 +112,18 @@ class KimiRunner(AcpRunner):
         config = {}
         if config_path.is_file():
             try:
-                # Credentials remain in memory/private runtime files. Do not
-                # return or log this configuration, even on a parse failure.
+                # Read only public model metadata; never rewrite native settings
+                # or copy credentials into temporary homes that lose sessions.
                 with config_path.open("rb") as file:
-                    original = tomllib.load(file)
-                config = {key: original[key] for key in
-                          ("providers", "models", "default_model", "thinking", "services") if key in original}
+                    config = tomllib.load(file)
             except (OSError, ValueError):
                 raise AcpError("Cannot read the local Kimi model configuration; repair config.toml in Kimi Code") from None
         self.model_metadata = {alias: {key: item.get(key) for key in
                               ("provider", "model", "display_name", "support_efforts", "default_effort", "capabilities")}
                                for alias, item in config.get("models", {}).items() if isinstance(item, dict)}
-        # Refuse project-supplied executable customizations, instead of starting
-        # them before the ACP permission handler has control.
-        for path in (cwd / ".mcp.json", cwd / ".kimi-code" / "mcp.json", cwd / ".kimi-code" / "plugins"):
-            if path.exists():
-                raise AcpError("blocked: project Kimi MCP/plugin configuration is not enabled in Auto Research")
-        with tempfile.TemporaryDirectory(prefix="autoresearch-kimi-") as directory:
-            private = Path(directory)
-            private.chmod(0o700)
-            # Keep refresh-token rotation in the original storage. Copying tokens
-            # into a disposable home would invalidate the user's original login.
-            credentials = source / "credentials"
-            if credentials.is_dir():
-                (private / "credentials").symlink_to(credentials, target_is_directory=True)
-                oauth = source / "oauth"
-                oauth.mkdir(mode=0o700, exist_ok=True)
-                (private / "oauth").symlink_to(oauth, target_is_directory=True)
-            tools = ["Read", "Grep", "Glob"]
-            if role == "worker":
-                tools.extend(["Write", "Edit", "Bash"])
-            if allow_web:
-                tools.extend(["WebSearch", "FetchURL"])
-            config.update(default_permission_mode="manual", default_plan_mode=False,
-                          merge_all_available_skills=False, builtin_product_skills=False,
-                          auto_session_title=False, telemetry=False,
-                          tools={"enabled": tools}, hooks=[],
-                          task={"keep_alive_on_exit": False, "bash_auto_background_on_timeout": False,
-                                "kill_grace_period_ms": 1000},
-                          loop_control={"max_steps_per_turn": 40, "max_attempts_per_step": 3})
-            write_private_config(private / "config.toml", config)
-            env = self.child_environment()
-            env.update(KIMI_CODE_HOME=str(private), KIMI_DISABLE_TELEMETRY="1",
-                       KIMI_CODE_BACKGROUND_KEEP_ALIVE_ON_EXIT="false", KIMI_CODE_BUILTIN_PRODUCT_SKILLS="false",
-                       AUTORESEARCH_ALLOW_WEB="1" if allow_web else "0")
-            # Model-family environment injection would bypass the user's chosen
-            # catalog identity. Runtime selection is applied through ACP instead.
-            for key in list(env):
-                if key.startswith("KIMI_MODEL_") or key.startswith("KIMI_CODE_EXPERIMENTAL_"):
-                    env.pop(key)
-            yield [self.binary, "acp"], env, []
+        env = self.child_environment()
+        env.update(KIMI_CODE_HOME=str(source), AUTORESEARCH_ALLOW_WEB="1" if allow_web else "0")
+        yield [self.binary, "acp"], env, []
 
     def catalog(self, session: dict) -> dict:
         result = super().catalog(session)

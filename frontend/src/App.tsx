@@ -1,26 +1,19 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent, PointerEvent } from 'react'
-import { ArrowDown, Send, BookOpen, CheckCheck, ChevronDown, ChevronRight, Circle, CircleCheck, FileCode2, FileImage, FileSpreadsheet, FileText, FlaskConical, FolderClosed, House, Layers3, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, Paperclip, Pause, Play, Plus, Sparkles, Square, X } from 'lucide-react'
+import { ArrowDown, Send, CheckCheck, ChevronDown, Circle, CircleCheck, FileCode2, FileImage, FileSpreadsheet, FileText, FlaskConical, FolderClosed, House, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, Paperclip, Pause, Play, Plus, Sparkles, Square, X } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { getDetail, getProjects, getRuntimes, jsonPost, request, saveRuntime } from './api'
+import { getDetail, getProjects, getRuntimes, jsonPost, request, saveRuntime, savePreferences } from './api'
+import { FileNavigation, FileViewer } from './FileWorkspace'
+import { PreferenceFields, ProjectPreferences } from './ProjectPreferences'
 import { RunActivity } from './RunActivity'
 import { DEFAULT_RUNTIME, ProjectRuntime, RunHistory, RuntimeFields, runtimeName, runtimeStatusKey } from './RuntimeControls'
 import { formatUiMessage, getStoredLocale, UiError, useI18n } from './i18n'
 import type { Locale, Translator, TranslationKey, UiMessage } from './i18n'
-import type { Artifact, Decision, Project, ProjectDetail, Reference, RuntimeConfig, RuntimeInfo } from './types'
+import type { Artifact, Decision, Project, ProjectDetail, ProjectPreferences as Preferences, Reference, RuntimeConfig, RuntimeInfo } from './types'
 
-const STAGES = [
-  { id: 'intake', labelKey: 'stage.intake' as const, icon: BookOpen, aliases: ['intake', 'references', 'reference', 'scout', 'research', 'materials'] },
-  { id: 'ideas', labelKey: 'stage.ideas' as const, icon: Sparkles, aliases: ['ideas', 'idea', 'ideation', 'direction'] },
-  { id: 'plan', labelKey: 'stage.plan' as const, icon: FileCode2, aliases: ['plan', 'planning', 'baseline'] },
-  { id: 'pilot', labelKey: 'stage.pilot' as const, icon: FlaskConical, aliases: ['pilot', 'validation'] },
-  { id: 'experiment', labelKey: 'stage.experiment' as const, icon: Layers3, aliases: ['experiment', 'experiments', 'full', 'full_experiment', 'execution'] },
-  { id: 'report', labelKey: 'stage.report' as const, icon: CheckCheck, aliases: ['report', 'review', 'final', 'finalize', 'completed'] },
-]
 const STATE_LABELS: Record<string, TranslationKey> = { idle: 'status.idle', running: 'status.running', waiting_decision: 'status.waiting_decision', paused: 'status.paused', interrupted: 'status.interrupted', failed: 'status.failed', completed: 'status.completed', cancelled: 'status.cancelled' }
-const ROLE_LABELS: Record<string, TranslationKey> = { lead: 'role.lead', worker: 'role.worker', reviewer: 'role.reviewer', system: 'role.system' }
-const stageFor = (value?: string) => STAGES.find(stage => stage.aliases.includes(value || ''))?.id || 'intake'
+const ROLE_LABELS: Record<string, TranslationKey> = { researcher: 'role.researcher', lead: 'role.lead', worker: 'role.worker', reviewer: 'role.reviewer', system: 'role.system' }
 const titleOf = (a: Artifact, t: Translator) => a.title || a.name || a.filename || t('artifact.untitled')
 const filenameOf = (a: Artifact) => a.filename || a.name || a.title || 'artifact'
 const timeOf = (value: string | undefined, locale: Locale) => value ? new Date(value).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit' }) : ''
@@ -32,18 +25,20 @@ function ArtifactIcon({ artifact, size = 15 }: { artifact: Artifact; size?: numb
   if (/json|code|\.py|\.ts/.test(type)) return <FileCode2 size={size} />
   return <FileText size={size} />
 }
-type EvidenceKind = 'artifact' | 'reference'
+const decodePath = (path: string) => { try { return decodeURIComponent(path) } catch { return path } }
+type EvidenceKind = 'artifact' | 'reference' | 'file'
 const EvidenceLinkContext = createContext<((kind: EvidenceKind, id: string) => void) | null>(null)
 
 function Markdown({ children }: { children: string }) {
   const openEvidence = useContext(EvidenceLinkContext)
   return <div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{
     a: ({ children: label, href }) => {
-      const evidence = href?.match(/^#(artifact|reference)\/(.*)$/)
+      const evidence = href?.match(/^#(artifact|reference|file)\/(.*)$/)
       if (evidence) return <a href={href} onClick={event => {
         event.preventDefault()
         openEvidence?.(evidence[1] as EvidenceKind, evidence[2])
       }}>{label}</a>
+      if (href && !/^[a-z][a-z\d+.-]*:|^\/\/|^#/i.test(href)) return <a href={href} onClick={event => { event.preventDefault(); openEvidence?.('file', decodePath(new URL(href, 'https://workspace.invalid/').pathname.slice(1))) }}>{label}</a>
       return <a href={href} target="_blank" rel="noreferrer">{label}</a>
     },
   }}>{children}</ReactMarkdown></div>
@@ -59,7 +54,10 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [connected, setConnected] = useState(true)
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 760)
-  const [expandedStages, setExpandedStages] = useState<Set<string>>(new Set(['intake']))
+  const [selectedPath, setSelectedPath] = useState<string | null>(null)
+  const [filesRevision, setFilesRevision] = useState(0)
+  const dirtyFile = useRef(false)
+  const onDirtyChange = useCallback((dirty: boolean) => { dirtyFile.current = dirty }, [])
   const [selectedArtifact, setSelectedArtifact] = useState<Artifact | null>(null)
   const [selectedReference, setSelectedReference] = useState<Reference | null>(null)
   const [inspectorWidth, setInspectorWidth] = useState(440)
@@ -79,31 +77,25 @@ export default function App() {
   const isDemo = !!project?.is_demo
   const currentState = project?.status || 'idle'
   const liveRuns = (detail?.runs || []).filter(run => ['running', 'queued', 'pending'].includes(run.status))
-  const pendingDecisions = (detail?.decisions || []).filter(decision => ['pending', 'open', 'waiting'].includes(decision.status))
   const selectedRuntime = project?.runtime || DEFAULT_RUNTIME
   const runtimeInfo = runtimes.find(item => item.id === selectedRuntime.agent)
   const runtimeReady = runtimeInfo?.ready === true
   const runtimeHint: UiMessage = !connected ? { key: 'connection.offlineHint' } : runtimesLoading ? { key: 'runtime.loading' } : !runtimeInfo ? { key: 'runtime.loadError' } : runtimeReady ? { key: 'runtime.operation', params: { agent: runtimeName(selectedRuntime, runtimes), status: { key: 'runtime.ready' } } } : { key: 'runtime.unavailable', params: { agent: runtimeName(selectedRuntime, runtimes) } }
-  const openArtifact = (artifact: Artifact) => { setSelectedReference(null); setSelectedArtifact(artifact) }
-  const closeViewer = () => { setSelectedArtifact(null); setSelectedReference(null) }
+  const canLeaveFile = () => !dirtyFile.current || window.confirm(t('files.discard'))
+  const revealFile = () => { if (window.innerWidth <= 760) setSidebarOpen(false) }
+  const clearViewer = () => { dirtyFile.current = false; setSelectedPath(null); setSelectedArtifact(null); setSelectedReference(null) }
+  const openArtifact = (artifact: Artifact) => { if (!canLeaveFile()) return; clearViewer(); revealFile(); setSelectedArtifact(artifact) }
+  const openReference = (reference: Reference) => { if (!canLeaveFile()) return; clearViewer(); revealFile(); setSelectedReference(reference) }
+  const openPath = (path: string) => { if (selectedPath === path || !canLeaveFile()) return; clearViewer(); revealFile(); setSelectedPath(path) }
+  const closeViewer = () => { if (!canLeaveFile()) return; clearViewer() }
   const openEvidence = (kind: EvidenceKind, id: string) => {
+    if (kind === 'file') { openPath(decodePath(id)); return }
     if (kind === 'artifact') {
       const artifact = detail?.artifacts.find(item => item.id === id)
-      if (artifact) {
-        openArtifact(artifact)
-        setExpandedStages(previous => new Set([...previous, stageFor(artifact.stage)]))
-        setNotice(null)
-        return
-      }
+      if (artifact) { openArtifact(artifact); return }
     } else {
       const reference = detail?.references.find(item => item.id === id)
-      if (reference) {
-        setSelectedArtifact(null)
-        setSelectedReference(reference)
-        setExpandedStages(previous => new Set([...previous, 'intake']))
-        setNotice(null)
-        return
-      }
+      if (reference) { openReference(reference); return }
     }
     setNotice({ key: 'evidence.notFound', params: { kind: { key: kind === 'artifact' ? 'evidence.artifact' : 'evidence.reference' }, id: id || { key: 'evidence.missingId' } } })
   }
@@ -112,7 +104,8 @@ export default function App() {
 
 
   const selectProject = useCallback((id: string) => {
-    if (activeId.current === id) return
+    if (activeId.current === id || (dirtyFile.current && !window.confirm(t('files.discard')))) return
+    dirtyFile.current = false; setSelectedPath(null)
     activeId.current = id
     setProjectId(id)
     setDetail(null)
@@ -122,11 +115,12 @@ export default function App() {
     setNotice(null)
     setLoading(true)
     followScroll.current = true
-  }, [])
+  }, [t])
 
   const goHome = () => {
+    if (!canLeaveFile()) return
     activeId.current = null
-    setProjectId(null); setDetail(null); closeViewer(); setDraft('')
+    setProjectId(null); setDetail(null); clearViewer(); setDraft('')
     setNotice(null); setLoading(false); setShowScrollDown(false)
     followScroll.current = true
     scrollRef.current?.scrollTo({ top: 0 })
@@ -166,14 +160,10 @@ export default function App() {
     return () => { stopped = true; clearTimeout(timer) }
   }, [projectId, refresh])
 
-  useEffect(() => {
-    if (project?.current_stage) setExpandedStages(previous => new Set([...previous, stageFor(project.current_stage)]))
-  }, [project?.current_stage])
-
   const lastMessage = detail?.messages.at(-1)
   useEffect(() => {
     if (projectId && followScroll.current) requestAnimationFrame(() => { const el = scrollRef.current; if (el) el.scrollTop = el.scrollHeight })
-  }, [projectId, lastMessage?.id, lastMessage?.content, pendingDecisions.length, liveRuns.length, loading])
+  }, [projectId, lastMessage?.id, lastMessage?.content, liveRuns.length, loading])
   useEffect(() => {
     const content = contentRef.current
     if (!content || currentState !== 'running') return
@@ -198,7 +188,8 @@ export default function App() {
     const id = projectId
     setBusy('send'); setNotice(null)
     try {
-      await jsonPost(`/api/projects/${id}/messages`, { content: text, language: locale })
+      const result = await jsonPost<{ queued?: boolean }>(`/api/projects/${id}/messages`, { content: text, language: locale })
+      if (activeId.current === id && (result.queued || currentState === 'running')) setNotice({ key: 'chat.queued' })
       drafts.current[id] = ''
       if (activeId.current === id) { setDraft(''); followScroll.current = true }
       await refresh(id)
@@ -213,12 +204,6 @@ export default function App() {
     try { await jsonPost(`/api/projects/${projectId}/control`, { action }); await refresh(projectId) }
     catch (error) { setNotice(errorText(error, t)) } finally { setBusy(null) }
   }
-  const decide = async (decision: Decision, optionId: string) => {
-    if (!projectId || busy) return
-    setBusy(decision.id); setNotice(null)
-    try { await jsonPost(`/api/projects/${projectId}/decisions/${decision.id}`, { option_id: optionId }); followScroll.current = true; await refresh(projectId) }
-    catch (error) { setNotice(errorText(error, t)); await refresh(projectId).catch(() => undefined) } finally { setBusy(null) }
-  }
   const uploadFiles = async (files: FileList | null) => {
     if (!projectId || !files?.length || busy) return
     const data = new FormData()
@@ -226,14 +211,14 @@ export default function App() {
     setBusy('upload'); setNotice(null)
     try {
       await request(`/api/projects/${projectId}/references`, { method: 'POST', body: data })
-      setExpandedStages(previous => new Set([...previous, 'intake']))
+      setFilesRevision(value => value + 1)
       await refresh(projectId)
     } catch (error) { setNotice(errorText(error, t)) } finally { setBusy(null); if (uploadRef.current) uploadRef.current.value = '' }
   }
-  const createProject = async (name: string, goal: string, mode: 'collaborative' | 'autonomous', runtime: RuntimeConfig) => {
+  const createProject = async (name: string, goal: string, mode: 'collaborative' | 'autonomous', runtime: RuntimeConfig, maxMinutes: number | null) => {
     setBusy('create'); setNotice(null)
     try {
-      const created = await jsonPost<Project>('/api/projects', { name, goal, mode, runtime, max_steps: 8, max_minutes: 20, language: locale })
+      const created = await jsonPost<Project>('/api/projects', { name, goal, mode, runtime, max_minutes: maxMinutes, language: locale })
       setProjects(previous => [created, ...previous]); setNewProjectOpen(false); selectProject(created.id)
     } catch (error) { setNotice(errorText(error, t)); throw error } finally { setBusy(null) }
   }
@@ -252,6 +237,17 @@ export default function App() {
       return true
     } catch (error) { setNotice(errorText(error, t)); return false } finally { setBusy(null) }
   }
+  const updatePreferences = async (preferences: Preferences): Promise<boolean> => {
+    if (!projectId || busy) return false
+    const id = projectId
+    setBusy('settings'); setNotice(null)
+    try {
+      const updated = await savePreferences(id, preferences)
+      setProjects(previous => previous.map(item => item.id === id ? updated : item))
+      if (activeId.current === id) { setDetail(previous => previous ? { ...previous, project: updated } : previous); setNotice({ key: 'preferences.saved' }) }
+      return true
+    } catch (error) { setNotice(errorText(error, t)); return false } finally { setBusy(null) }
+  }
   const launchDemo = async () => {
     setBusy('demo'); setNotice(null)
     try {
@@ -267,33 +263,28 @@ export default function App() {
     const end = () => { document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', end); document.body.classList.remove('resizing') }
     document.body.classList.add('resizing'); document.addEventListener('pointermove', move); document.addEventListener('pointerup', end, { once: true })
   }
-  const toggleStage = (id: string) => setExpandedStages(previous => { const next = new Set(previous); next.has(id) ? next.delete(id) : next.add(id); return next })
   const realProjects = projects.filter(item => !item.is_demo)
   const switchableProjects = projects
   const projectLabel = project?.name || projects.find(p => p.id === projectId)?.name || 'Auto Research'
 
-  return <EvidenceLinkContext.Provider value={openEvidence}><div className={`app-shell ${sidebarOpen ? '' : 'sidebar-collapsed'} ${selectedArtifact || selectedReference ? 'inspector-visible' : ''}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
+  return <EvidenceLinkContext.Provider value={openEvidence}><div className={`app-shell ${sidebarOpen ? '' : 'sidebar-collapsed'} ${selectedPath || selectedArtifact || selectedReference ? 'inspector-visible' : ''}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
     <aside className="sidebar" aria-label={t('sidebar.label')}>
       <div className="brand-row"><div className="brand-mark"><FlaskConical size={18} strokeWidth={1.8} /></div>{sidebarOpen && <span className="brand-name">Auto Research</span>}<button className="language-toggle" onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')} title={t(locale === 'zh' ? 'language.switchEnglish' : 'language.switchChinese')} aria-label={t(locale === 'zh' ? 'language.switchEnglish' : 'language.switchChinese')}>{t('language.toggle')}</button><button className="icon-button sidebar-toggle" onClick={() => setSidebarOpen(!sidebarOpen)} title={sidebarOpen ? t('sidebar.collapse') : t('sidebar.expand')} aria-label={sidebarOpen ? t('sidebar.collapse') : t('sidebar.expand')}>{sidebarOpen ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</button></div>
       {sidebarOpen ? <>
         <button className={`home-nav ${!projectId ? 'active' : ''}`} onClick={goHome} title={t('app.backHome')}><House size={16} /><span>{t('app.home')}</span></button><button className="new-project-button" onClick={() => setNewProjectOpen(true)}><Plus size={16} /><span>{t('sidebar.new')}</span><span className="subtle-shortcut">{t('sidebar.newTag')}</span></button>
         <div className="project-switcher"><span className="sidebar-eyebrow">{t('sidebar.current')}</span><div className="select-wrap"><FolderClosed size={15} /><select aria-label={t('sidebar.select')} value={projectId || ''} onChange={e => { if (e.target.value) selectProject(e.target.value) }} disabled={!switchableProjects.length}><option value="">{t(switchableProjects.length ? 'sidebar.choose' : 'sidebar.noProjects')}</option>{switchableProjects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select><ChevronDown size={13} /></div></div>
-        <nav className="research-navigation">{projectId ? <><div className="sidebar-section-title"><span>{t('sidebar.workspace')}</span><span className="tiny-label">{t('sidebar.artifactCount', { count: detail?.artifacts.length || 0 })}</span></div>
-          <button className="chat-nav active" onClick={() => { closeViewer(); textareaRef.current?.focus() }}><MessageSquare size={16} /><span>{t('sidebar.chat')}</span></button>
-          <div className="stages-list">{STAGES.map(stage => {
-            const stageArtifacts = (detail?.artifacts || []).filter(a => stageFor(a.stage) === stage.id)
-            const refs = stage.id === 'intake' ? detail?.references || [] : []
-            const expanded = expandedStages.has(stage.id)
-            const current = !!project?.current_stage && stageFor(project.current_stage) === stage.id
-            return <div key={stage.id} className={`stage-group ${current ? 'current' : ''}`}><button className="stage-toggle" onClick={() => toggleStage(stage.id)} aria-expanded={expanded}><span className="stage-chevron">{expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span><stage.icon size={15} /><span>{t(stage.labelKey)}</span>{current && currentState === 'running' ? <span className="stage-live-dot" /> : <span className="stage-count">{stageArtifacts.length + refs.length || ''}</span>}</button>{expanded && <div className="stage-children">{refs.map(reference => <button className={`reference-item ${selectedReference?.id === reference.id ? 'selected' : ''}`} key={reference.id} title={reference.name || reference.filename} onClick={() => { setSelectedArtifact(null); setSelectedReference(reference) }}><Paperclip size={13} /><span>{reference.name || reference.filename || t('reference.untitled')}</span><span className="reference-tag">{t('sidebar.original')}</span></button>)}{stageArtifacts.map(artifact => <button key={artifact.id} className={`artifact-item ${selectedArtifact?.id === artifact.id ? 'selected' : ''}`} onClick={() => openArtifact(artifact)} title={titleOf(artifact, t)}><ArtifactIcon artifact={artifact} size={13} /><span>{titleOf(artifact, t)}</span>{artifact.version && artifact.version > 1 ? <span className="artifact-version">v{artifact.version}</span> : null}</button>)}{stage.id === 'intake' && <button className="add-reference-button" disabled={!projectId || !!busy} onClick={() => uploadRef.current?.click()}><Plus size={13} />{t('sidebar.addReferences')}</button>}{!stageArtifacts.length && !refs.length && stage.id !== 'intake' && <p className="stage-empty">{t('sidebar.stageEmpty')}</p>}</div>}</div>
-          })}</div>
+        <nav className="research-navigation">{projectId ? <>
+          <button className={`chat-nav ${!selectedPath && !selectedArtifact && !selectedReference ? 'active' : ''}`} onClick={() => { closeViewer(); textareaRef.current?.focus() }}><MessageSquare size={16} /><span>{t('sidebar.chat')}</span></button>
+          <FileNavigation key={projectId} projectId={projectId} selected={selectedPath} revision={filesRevision} onOpen={openPath} />
+          <button className="add-reference-button" disabled={!!busy} onClick={() => uploadRef.current?.click()}><Plus size={13} />{t('sidebar.addReferences')}</button>
+          {!!(detail?.artifacts.length || detail?.references.length || detail?.decisions.length) && <details className="legacy-history"><summary>{t('files.history')}</summary>{detail?.references.map(reference => <button className={`reference-item ${selectedReference?.id === reference.id ? 'selected' : ''}`} key={reference.id} title={reference.name || reference.filename} onClick={() => openReference(reference)}><Paperclip size={13} /><span>{reference.name || reference.filename || t('reference.untitled')}</span></button>)}{detail?.artifacts.map(artifact => <button key={artifact.id} className={`artifact-item ${selectedArtifact?.id === artifact.id ? 'selected' : ''}`} onClick={() => openArtifact(artifact)} title={titleOf(artifact, t)}><ArtifactIcon artifact={artifact} size={13} /><span>{titleOf(artifact, t)}</span></button>)}{!!detail?.decisions.length && <div className="legacy-decision-list"><h3>{t('files.decisions')}</h3><p>{t('files.decisionNote')}</p>{detail.decisions.map(decision => <DecisionHistory key={decision.id} decision={decision} />)}</div>}</details>}
         </> : <div className="home-sidebar-projects"><div className="sidebar-section-title">{t('sidebar.projects')}</div>{realProjects.length ? realProjects.map(item => <button key={item.id} onClick={() => selectProject(item.id)} title={item.name}><FolderClosed size={15} /><span>{item.name}</span></button>) : <p>{t('sidebar.noProjects')}</p>}</div>}</nav>
-        <div className="sidebar-bottom"><button className="demo-entry" onClick={() => void launchDemo()} disabled={!!busy}><Play size={14} /><span>{t('demo.entry')}</span>{busy === 'demo' && <LoaderCircle className="spin" size={13} />}</button><button className="connection-status" title={formatUiMessage(runtimeHint, t)} onClick={() => setNotice(runtimeHint)}><span className={`status-dot ${connected && !runtimesLoading && runtimeReady ? 'green' : ''}`} /><span>{!connected ? t('connection.offline') : runtimesLoading ? t('runtime.loading') : !runtimeInfo ? t('runtime.loadError') : t('runtime.operation', { agent: runtimeName(selectedRuntime, runtimes), status: t(runtimeStatusKey(runtimeInfo)) })}</span><span className="prototype-label">{t('app.prototype')}</span></button></div>
+        <div className="sidebar-bottom"><button className="demo-entry" onClick={() => void launchDemo()} disabled={!!busy}><Play size={14} /><span>{t('demo.entry')}</span>{busy === 'demo' && <LoaderCircle className="spin" size={13} />}</button><button className="connection-status" title={formatUiMessage(runtimeHint, t)} onClick={() => setNotice(runtimeHint)}><span className={`status-dot ${connected && !runtimesLoading && runtimeReady ? 'green' : ''}`} /><span>{!connected ? t('connection.offline') : runtimesLoading ? t('runtime.loading') : !runtimeInfo ? t('runtime.loadError') : t('runtime.operation', { agent: runtimeName(selectedRuntime, runtimes), status: t(runtimeStatusKey(runtimeInfo)) })}</span></button></div>
       </> : <div className="collapsed-actions"><button className="icon-button" title={t('app.backHome')} aria-label={t('app.backHome')} onClick={goHome}><House size={19} /></button><button className="icon-button" title={t('sidebar.new')} aria-label={t('sidebar.new')} onClick={() => setNewProjectOpen(true)}><Plus size={19} /></button><button className="icon-button" title={t('sidebar.expandDirectory')} aria-label={t('sidebar.expandDirectory')} onClick={() => setSidebarOpen(true)}><FolderClosed size={18} /></button></div>}
     </aside>
 
     <main className="chat-workspace">
-      <header className="workspace-header"><div className="workspace-heading"><h1>{projectLabel}</h1>{isDemo && <span className="demo-badge">{t('demo.label')}</span>}</div><div className="workspace-actions">{project && <span className={`project-status status-${currentState}`}><span className="status-dot" />{STATE_LABELS[currentState] ? t(STATE_LABELS[currentState]) : currentState}</span>}{detail && detail.artifacts.length > 0 && !selectedArtifact && !selectedReference && <button className="icon-button" title={t('viewer.latest')} aria-label={t('viewer.latest')} onClick={() => openArtifact(detail.artifacts.at(-1)!)}><FileText size={17} /></button>}</div></header>
+      <header className="workspace-header"><div className="workspace-heading"><h1>{projectLabel}</h1>{isDemo && <span className="demo-badge">{t('demo.label')}</span>}</div><div className="workspace-actions">{project && !isDemo && <ProjectPreferences key={project.id} project={project} busy={!!busy} onSave={updatePreferences} />}{project && <span className={`project-status status-${currentState}`}><span className="status-dot" />{STATE_LABELS[currentState] ? t(STATE_LABELS[currentState]) : currentState}</span>}{detail && detail.artifacts.length > 0 && !selectedPath && !selectedArtifact && !selectedReference && <button className="icon-button" title={t('viewer.latest')} aria-label={t('viewer.latest')} onClick={() => openArtifact(detail.artifacts.at(-1)!)}><FileText size={17} /></button>}</div></header>
       {isDemo && <div className="demo-banner"><FlaskConical size={14} /><span>{t('demo.banner')}</span></div>}
       <div className="conversation-scroll" ref={scrollRef} onScroll={onScroll}>
         <div className="conversation-content" ref={contentRef}>
@@ -303,38 +294,35 @@ export default function App() {
           </>}
           {detail && !isDemo && <RunActivity key={projectId!} projectId={projectId!} runs={detail.runs} />}
           {detail && <RunHistory runs={detail.runs} runtimes={runtimes} />}
-          {pendingDecisions.map(decision => <DecisionCard key={decision.id} decision={decision} busy={!!busy} onChoose={option => void decide(decision, option)} />)}
           {!!detail?.artifacts.length && <div className="recent-artifacts"><span className="recent-artifacts-label">{t('chat.recentArtifacts')}</span>{detail.artifacts.slice(-3).map(artifact => <button key={artifact.id} onClick={() => openArtifact(artifact)}><ArtifactIcon artifact={artifact} /><span>{titleOf(artifact, t)}</span></button>)}</div>}
 
-          {['paused', 'interrupted', 'cancelled', 'failed'].includes(currentState) && <div className="run-state-note"><span>{currentState === 'paused' ? t('chat.pausedNote') : currentState === 'interrupted' ? t('chat.interruptedNote') : currentState === 'cancelled' ? t('chat.cancelledNote') : t('chat.failedNote')}</span>{['paused', 'interrupted'].includes(currentState) && <button className="text-button" disabled={!!busy} onClick={() => void control('resume')}>{t('chat.resumeResearch')}</button>}</div>}
+          {['paused', 'interrupted', 'cancelled', 'failed'].includes(currentState) && <div className="run-state-note"><span>{currentState === 'paused' ? t('chat.pausedNote') : currentState === 'interrupted' ? t('chat.interruptedNote') : currentState === 'cancelled' ? t('chat.cancelledNote') : t('chat.failedNote')}</span>{['paused', 'interrupted', 'failed', 'cancelled'].includes(currentState) && <button className="text-button" disabled={!!busy} onClick={() => void control('resume')}>{t('chat.resumeResearch')}</button>}</div>}
         </div>
       </div>
       <div className="composer-area">{showScrollDown && <button className="scroll-down" title={t('chat.latest')} aria-label={t('chat.latest')} onClick={scrollBottom}><ArrowDown size={16} /></button>}{notice && <div className="notice" role="alert"><span>{formatUiMessage(notice, t)}</span>{!runtimeReady && <button className="status-recheck" disabled={!!busy || runtimesLoading} onClick={() => void refreshStatus()}>{t('connection.recheck')}</button>}<button className="icon-button" title={t('chat.dismiss')} aria-label={t('chat.dismiss')} onClick={() => setNotice(null)}><X size={14} /></button></div>}
-        {projectId && <>{project && !isDemo && <ProjectRuntime key={project.id} value={selectedRuntime} batch={project.batch_runtime} runtimes={runtimes} busy={!!busy} onSave={updateRuntime} onRefresh={() => void refreshStatus()} />}<div className={`composer ${!project ? 'inactive' : ''}`}><textarea ref={textareaRef} value={draft} onChange={e => updateDraft(e.target.value)} onKeyDown={handleKeyDown} disabled={!project || busy === 'send'} placeholder={!project ? t('chat.placeholderHome') : isDemo ? t('chat.placeholderDemo') : t('chat.placeholder')} aria-label={t('chat.messageLabel')} rows={2} /><div className="composer-toolbar"><div className="composer-tools"><button className="icon-button" onClick={() => uploadRef.current?.click()} disabled={!project || !!busy} title={t('sidebar.addReferences')} aria-label={t('sidebar.addReferences')}>{busy === 'upload' ? <LoaderCircle size={18} className="spin" /> : <Paperclip size={18} />}</button><span className="mode-label"><span className="mode-dot" />{project?.mode === 'autonomous' ? t('chat.autonomous') : t('chat.collaborative')}</span></div><div className="run-controls">{currentState === 'running' && <button className="control-button" onClick={() => void control('pause')} disabled={!!busy} title={t('chat.pauseHint')}><Pause size={13} />{t('chat.pause')}</button>}{['paused', 'interrupted'].includes(currentState) && <button className="control-button" onClick={() => void control('resume')} disabled={!!busy}><Play size={13} />{t('chat.resume')}</button>}{['running', 'paused', 'waiting_decision'].includes(currentState) && <button className="icon-button stop-button" onClick={() => void control('cancel')} disabled={!!busy} aria-label={t('chat.cancel')} title={t('chat.cancel')}><Square size={13} /></button>}<button className="send-button" aria-label={t('chat.send')} title={t('chat.send')} disabled={!project || !draft.trim() || !!busy} onClick={() => void sendMessage()}>{busy === 'send' ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}</button></div></div></div><div className="composer-footnote"><span>{isDemo ? t('demo.noCodex') : t('chat.evidenceHint')}</span><span>{t('chat.keyboardHint')}</span></div></>}
+        {projectId && <>{project && !isDemo && <ProjectRuntime key={project.id} value={selectedRuntime} batch={project.batch_runtime} runtimes={runtimes} busy={!!busy} onSave={updateRuntime} onRefresh={() => void refreshStatus()} />}<div className={`composer ${!project ? 'inactive' : ''}`}><textarea ref={textareaRef} value={draft} onChange={e => updateDraft(e.target.value)} onKeyDown={handleKeyDown} disabled={!project || busy === 'send'} placeholder={!project ? t('chat.placeholderHome') : isDemo ? t('chat.placeholderDemo') : t('chat.placeholder')} aria-label={t('chat.messageLabel')} rows={2} /><div className="composer-toolbar"><div className="composer-tools"><button className="icon-button" onClick={() => uploadRef.current?.click()} disabled={!project || !!busy} title={t('sidebar.addReferences')} aria-label={t('sidebar.addReferences')}>{busy === 'upload' ? <LoaderCircle size={18} className="spin" /> : <Paperclip size={18} />}</button><span className="mode-label"><span className="mode-dot" />{project?.mode === 'autonomous' ? t('chat.autonomous') : t('chat.collaborative')}</span></div><div className="run-controls">{currentState === 'running' && <button className="control-button" onClick={() => void control('pause')} disabled={!!busy} title={t('chat.pauseHint')}><Pause size={13} />{t('chat.pause')}</button>}{['paused', 'interrupted', 'failed', 'cancelled'].includes(currentState) && <button className="control-button" onClick={() => void control('resume')} disabled={!!busy}><Play size={13} />{t('chat.resume')}</button>}{['running', 'paused'].includes(currentState) && <button className="icon-button stop-button" onClick={() => void control('cancel')} disabled={!!busy} aria-label={t('chat.cancel')} title={t('chat.cancel')}><Square size={13} /></button>}<button className="send-button" aria-label={t('chat.send')} title={t('chat.send')} disabled={!project || !draft.trim() || !!busy} onClick={() => void sendMessage()}>{busy === 'send' ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}</button></div></div></div><div className="composer-footnote"><span>{isDemo ? t('demo.noCodex') : t('chat.evidenceHint')}</span><span>{t('chat.keyboardHint')}</span></div></>}
       </div>
     </main>
-    {(selectedArtifact || selectedReference) && projectId && <><div className="inspector-resize" role="separator" aria-label={t('viewer.resize')} aria-orientation="vertical" tabIndex={0} onPointerDown={beginResize} onKeyDown={event => { if (event.key === 'ArrowLeft') setInspectorWidth(w => Math.min(w + 30, window.innerWidth * .6)); if (event.key === 'ArrowRight') setInspectorWidth(w => Math.max(320, w - 30)) }} /><ArtifactViewer key={`${projectId}:${selectedArtifact?.id || selectedReference?.id}`} artifact={(selectedArtifact || selectedReference)!} source={selectedReference ? 'references' : 'artifacts'} projectId={projectId} onClose={closeViewer} /></>}
+    {(selectedPath || selectedArtifact || selectedReference) && projectId && <><div className="inspector-resize" role="separator" aria-label={t('viewer.resize')} aria-orientation="vertical" tabIndex={0} onPointerDown={beginResize} onKeyDown={event => { if (event.key === 'ArrowLeft') setInspectorWidth(w => Math.min(w + 30, window.innerWidth * .6)); if (event.key === 'ArrowRight') setInspectorWidth(w => Math.max(320, w - 30)) }} /><>{selectedPath ? <FileViewer key={`${projectId}:${selectedPath}`} projectId={projectId} path={selectedPath} onClose={closeViewer} onSaved={() => setFilesRevision(value => value + 1)} onDirtyChange={onDirtyChange} onOpen={openPath} /> : <ArtifactViewer key={`${projectId}:${selectedArtifact?.id || selectedReference?.id}`} artifact={(selectedArtifact || selectedReference)!} source={selectedReference ? 'references' : 'artifacts'} projectId={projectId} onClose={closeViewer} />}</></>}
     <input ref={uploadRef} type="file" multiple className="visually-hidden" onChange={e => void uploadFiles(e.target.files)} aria-label={t('chat.upload')} />
     {newProjectOpen && <NewProjectModal runtimes={runtimes} busy={busy === 'create'} onClose={() => setNewProjectOpen(false)} onCreate={createProject} />}
   </div></EvidenceLinkContext.Provider>
 }
 
-function DecisionCard({ decision, busy, onChoose }: { decision: Decision; busy: boolean; onChoose: (id: string) => void }) {
-  const { t } = useI18n()
-  const [selected, setSelected] = useState<string | null>(null)
-  const full = /full|experiment|expand/.test(decision.type || decision.kind || '')
-  return <section className="decision-card" aria-label={decision.title}><div className="decision-eyebrow"><span className="decision-icon">{full ? <FlaskConical size={14} /> : <Layers3 size={14} />}</span><span>{full ? t('decision.expand') : t('decision.direction')}</span><span className="waiting-tag">{t('decision.waiting')}</span></div><h3>{decision.title}</h3>{decision.description && <Markdown>{decision.description}</Markdown>}<div className="decision-options">{decision.options.map(option => <button key={option.id} className={`decision-option ${selected === option.id ? 'chosen' : ''}`} disabled={busy} onClick={() => setSelected(option.id)} aria-pressed={selected === option.id}><span className="radio-indicator">{selected === option.id && <span />}</span><span className="option-copy"><span className="option-title">{option.label}{option.recommended && <span className="recommended-tag">{t('decision.recommended')}</span>}</span>{option.description && <span className="option-description">{option.description}</span>}</span></button>)}</div><div className="decision-footer"><span>{t('decision.waitNote')}</span><button className="primary-button" disabled={!selected || busy} onClick={() => selected && onChoose(selected)}>{t('decision.confirm')}</button></div></section>
+function DecisionHistory({ decision }: { decision: Decision }) {
+  return <details className="legacy-decision"><summary>{decision.title}</summary>{decision.description && <Markdown>{decision.description}</Markdown>}<ul>{decision.options.map(option => <li key={option.id}><strong>{option.label}{decision.selected_option_id === option.id ? ' ✓' : ''}</strong>{option.description && <p>{option.description}</p>}</li>)}</ul></details>
 }
 
-function NewProjectModal({ busy, runtimes, onClose, onCreate }: { busy: boolean; runtimes: RuntimeInfo[]; onClose: () => void; onCreate: (name: string, goal: string, mode: 'collaborative' | 'autonomous', runtime: RuntimeConfig) => Promise<void> }) {
+function NewProjectModal({ busy, runtimes, onClose, onCreate }: { busy: boolean; runtimes: RuntimeInfo[]; onClose: () => void; onCreate: (name: string, goal: string, mode: 'collaborative' | 'autonomous', runtime: RuntimeConfig, maxMinutes: number | null) => Promise<void> }) {
   const { t } = useI18n()
   const dialog = useRef<HTMLDialogElement>(null)
   const [name, setName] = useState(''), [goal, setGoal] = useState(''), [error, setError] = useState<UiMessage>('')
-  const [mode, setMode] = useState<'collaborative' | 'autonomous'>('collaborative')
+  const [mode, setMode] = useState<'collaborative' | 'autonomous'>('autonomous')
+  const [minutes, setMinutes] = useState('')
   const [runtime, setRuntime] = useState<RuntimeConfig>(DEFAULT_RUNTIME)
   useEffect(() => { dialog.current?.showModal() }, [])
-  const submit = async (event: FormEvent) => { event.preventDefault(); if (!name.trim() || busy) return; setError(''); try { await onCreate(name.trim(), goal.trim(), mode, runtime) } catch (e) { setError(errorText(e, t)) } }
-  return <dialog ref={dialog} className="project-dialog" onCancel={event => { if (busy) event.preventDefault(); else onClose() }} onClick={event => { if (event.target === event.currentTarget && !busy) onClose() }}><form onSubmit={submit}><div className="dialog-header"><div className="dialog-symbol"><FlaskConical size={20} /></div><button className="icon-button" type="button" onClick={onClose} disabled={busy} aria-label={t('project.close')}><X size={18} /></button></div><h2>{t('home.start')}</h2><p>{t('project.description')}</p><label htmlFor="project-name">{t('project.name')}</label><input id="project-name" autoFocus value={name} maxLength={100} onChange={e => setName(e.target.value)} placeholder={t('project.namePlaceholder')} required /><label htmlFor="project-goal">{t('project.goal')} <span>{t('project.goalOptional')}</span></label><textarea id="project-goal" value={goal} onChange={e => setGoal(e.target.value)} placeholder={t('project.goalPlaceholder')} rows={3} /><fieldset className="new-project-runtime"><legend>{t('runtime.label')}</legend><RuntimeFields value={runtime} onChange={setRuntime} runtimes={runtimes} disabled={busy} /></fieldset><fieldset className="mode-picker"><legend>{t('project.mode')}</legend><label className={mode === 'collaborative' ? 'selected' : ''}><input type="radio" name="research-mode" value="collaborative" checked={mode === 'collaborative'} onChange={() => setMode('collaborative')} /><span><strong>{t('chat.collaborative')}</strong><small>{t('project.collaborativeDescription')}</small></span></label><label className={mode === 'autonomous' ? 'selected' : ''}><input type="radio" name="research-mode" value="autonomous" checked={mode === 'autonomous'} onChange={() => setMode('autonomous')} /><span><strong>{t('project.autonomous')}</strong><small>{t('project.autonomousDescription')}</small></span></label></fieldset><p className="project-limits">{t('project.limits')}</p>{error && <p className="form-error" role="alert">{formatUiMessage(error, t)}</p>}<div className="dialog-footer"><span><MessageSquare size={13} />{mode === 'collaborative' ? t('project.youDecide') : t('project.authorize')}</span><button className="primary-button" type="submit" disabled={!name.trim() || busy}>{busy && <LoaderCircle size={14} className="spin" />}{t('project.create')}</button></div></form></dialog>
+  const submit = async (event: FormEvent) => { event.preventDefault(); if (!name.trim() || busy) return; setError(''); const maxMinutes = minutes.trim() ? Number(minutes) : null; if (maxMinutes !== null && (!Number.isInteger(maxMinutes) || maxMinutes < 1 || maxMinutes > 10080)) { setError({ key: 'preferences.invalid' }); return } try { await onCreate(name.trim(), goal.trim(), mode, runtime, maxMinutes) } catch (e) { setError(errorText(e, t)) } }
+  return <dialog ref={dialog} className="project-dialog" onCancel={event => { if (busy) event.preventDefault(); else onClose() }} onClick={event => { if (event.target === event.currentTarget && !busy) onClose() }}><form onSubmit={submit}><div className="dialog-header"><div className="dialog-symbol"><FlaskConical size={20} /></div><button className="icon-button" type="button" onClick={onClose} disabled={busy} aria-label={t('project.close')}><X size={18} /></button></div><h2>{t('home.start')}</h2><p>{t('project.description')}</p><label htmlFor="project-name">{t('project.name')}</label><input id="project-name" autoFocus value={name} maxLength={100} onChange={e => setName(e.target.value)} placeholder={t('project.namePlaceholder')} required /><label htmlFor="project-goal">{t('project.goal')} <span>{t('project.goalOptional')}</span></label><textarea id="project-goal" value={goal} onChange={e => setGoal(e.target.value)} placeholder={t('project.goalPlaceholder')} rows={3} /><fieldset className="new-project-runtime"><legend>{t('runtime.label')}</legend><RuntimeFields value={runtime} onChange={setRuntime} runtimes={runtimes} disabled={busy} /></fieldset><details className="new-project-preferences"><summary>{t('preferences.more')}</summary><PreferenceFields mode={mode} minutes={minutes} onMode={setMode} onMinutes={setMinutes} disabled={busy} /></details>{error && <p className="form-error" role="alert">{formatUiMessage(error, t)}</p>}<div className="dialog-footer"><span><MessageSquare size={13} />{mode === 'collaborative' ? t('project.youDecide') : t('project.authorize')}</span><button className="primary-button" type="submit" disabled={!name.trim() || busy}>{busy && <LoaderCircle size={14} className="spin" />}{t('project.create')}</button></div></form></dialog>
 }
 
 function parseCSV(source: string): string[][] {

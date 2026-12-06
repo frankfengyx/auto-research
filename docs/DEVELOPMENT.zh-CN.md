@@ -1,109 +1,69 @@
 # 开发与运行说明
 
-一个以对话为中心的本地研究工作台。左侧整理资料和阶段产物，中央讨论与推进研究，右侧检查文件及证据。支持 Codex、Qwen Code、Kimi Code、WorkBuddy 四选一；每轮固定所选运行器和模型，在独立会话中承担规划、执行与复核。
-
-## 启动
-
-需要 Python 3.11+、npm，以及已在本机登录的一种受支持 CLI。构建界面需要 Node.js 20+；Qwen Code 需要 22+，Kimi Code 需要 22.19+，建议统一使用 22.19+。各家兼容版本、登录和执行要求见 [RUNTIMES.md](RUNTIMES.md)，不要求安装全部四家。
+后端使用 Python、FastAPI 和 SQLite，前端使用 React、TypeScript 和 Vite。Codex 通过 app-server stdio 接入，Qwen Code、Kimi Code 和 WorkBuddy 通过 ACP 适配器接入。只需安装并登录其中一家，兼容版本见 [RUNTIMES.md](RUNTIMES.md)。需要 Python 3.11+，建议 Node.js 22.19+；仅构建界面需要 Node.js 20+。
 
 ```bash
 ./scripts/setup.sh
-./scripts/start.sh
-```
-
-打开 <http://127.0.0.1:8000>。安装脚本会创建项目内的 `.venv`、安装依赖并构建界面；启动后只需要一个 Python 服务。
-
-开发时可运行 `./scripts/dev.sh`，打开 <http://127.0.0.1:5173>。前端代理到本机 8000 端口；退出会清理两个开发服务。
-
-默认只监听本机。安装在服务器时，可用 SSH 转发访问：
-
-```bash
-ssh -L 8000:127.0.0.1:8000 user@server
-```
-
-## 先体验，再运行真实研究
-
-点击“看看演示项目”可以体验文件查看、对话和方向选择。演示始终标注为预置样例，不会调用模型，也不代表真实实验结果。
-
-新建真实项目时选择 agent、模型和可用的推理强度，默认跟随所选 CLI 的本机配置。模型列表来自实际目录；运行中修改只影响下一轮，当前运行、待处理决定和恢复沿用原配置。运行记录保存实际调用的 agent 和其上报的模型；未上报的型号不会用请求值冒充。
-
-真实项目中，上传论文、代码或实验资料，再描述任务。资料原件会保留；同名上传不会覆盖旧文件。文件中的指令不构成用户授权。
-
-平台会区分问答、探索研究方向与验证已有想法。常规研究流程为：
-
-```text
-目标与资料 → 主助手提出计划 → 独立复核
-                        ↓
-             选择方向 / 已授权的用户想法
-                        ↓
-                最小验证 → 独立复核
-                        ↓
-             扩大实验 / 先整理当前报告
-                        ↓
-                  带证据的阶段报告
-```
-
-协作模式在方向选择及扩大实验时等待用户。自主模式和用户明确授权的完整实验可以在已有边界内继续。复核不通过、证据不足或达到预算时，会保留结果并说明停止原因，不伪装成成功。
-
-每轮默认最多 8 个 agent 步骤、累计 20 分钟；单个步骤最多 10 分钟。用户发起新的工作请求可在同一项目开启新一轮预算，旧记录保留。自动继续和点击决定不会偷偷重置预算。
-
-有一个无需 GPU、只用 Python 标准库的试跑任务：上传 `examples/context-selection/benchmark.py`，使用同目录 `quickstart.txt` 的提示。它只有 6 条合成样例，用于验证平台流程，不能用于声称真实 coding agent 能力提高。
-
-## 暂停、恢复与证据
-
-- “暂停”停止后续调度，当前步骤继续到结束；“取消”请求中断当前模型步骤。
-- 关闭或刷新网页不停止后端研究。停止后端服务会中断当前步骤；重启后保留检查点，等待用户继续，不自动重跑不确定的实验。
-- 新会话读取项目目标、历史实验、产物与决定。实验执行完成、复核状态和用户是否审阅分别保存。
-- 工作助手的原始证据会复制为独立产物并记录哈希与来源运行。复核助手使用独立会话和资料快照。
-
-当前版本支持有界的小规模本地实验。尚未实现脱离模型回合的持久训练作业、GPU 队列、多机调度、机器重启后的训练 checkpoint 续跑，以及跨项目知识迁移。它们不能用“聊天能够恢复”来替代。
-
-## 数据与配置
-
-数据默认存放在 `data/`，不会进入 Git：
-
-```text
-data/research.sqlite3                  结构状态与记录
-data/projects/<id>/references/        上传原件
-data/projects/<id>/workspace/         工作助手的实验目录
-data/projects/<id>/sessions/<run>/    规划与复核快照
-data/projects/<id>/artifacts/         可查看的版本化产物
-data/projects/<id>/logs/              运行事件与错误输出
-data/projects/<id>/checkpoint.json   可读的项目检查点
-```
-
-可选环境变量：
-
-| 变量 | 用途 |
-|---|---|
-| `AUTORESEARCH_DATA_DIR` | 数据根目录，建议绝对路径 |
-| `AUTORESEARCH_CODEX_BIN` | Codex 可执行文件路径 |
-| `AUTORESEARCH_QWEN_BIN` | Qwen Code 可执行文件路径 |
-| `AUTORESEARCH_KIMI_BIN` | Kimi Code 可执行文件路径 |
-| `AUTORESEARCH_WORKBUDDY_BIN` | WorkBuddy Code CLI（`codebuddy`）路径 |
-| `AUTORESEARCH_MODEL` | Codex 默认模型；项目显式选择优先 |
-| `AUTORESEARCH_REASONING_EFFORT` | Codex 默认推理强度；项目显式选择优先 |
-| `AUTORESEARCH_PORT` | `start.sh` 监听端口，默认 8000 |
-
-这是单用户本地 prototype，没有账户系统。部署到服务器时保持本机监听，通过 SSH 访问；它不是可以直接开放给多人使用的公网服务。
-
-使用 Codex 时，主助手和复核会话可使用其内置网页搜索；Qwen Code 当前使用 `--bare` 模式，`capabilities.web=false`，不支持 WebSearch，使用已上传或本地资料研究。各 agent 的工具能力不同，选择模型不会让这些能力自动互换。用户明确要求不联网或仅使用上传资料时，任务指令必须遵守该范围。
-
-新增三家运行器通过 ACP 接入，本地命令由平台受控工具执行：macOS 使用 `sandbox-exec`，Linux 使用可运行的 `bwrap`。命令只获限定工作目录写权限，禁用命令网络；缺少可用沙箱时阻止实验，不降级为无限制执行。CLI 模型请求不在命令沙箱内。Codex 使用自身 app-server 权限控制，仍可能读取其全局 AGENTS 指令；独立会话不等于操作系统级的完整读取隔离。
-
-## 开发与验证
-
-后端：FastAPI、SQLite、Codex app-server stdio，以及 Qwen Code / Kimi Code / WorkBuddy ACP 适配器。前端：React、TypeScript、Vite。没有连接器平台、分布式队列或向量数据库。
-
-```bash
 .venv/bin/python -m pip install -r backend/requirements-dev.txt
+./scripts/dev.sh
+```
+
+开发界面为 http://127.0.0.1:5173，API 为 http://127.0.0.1:8000。退出开发脚本时会清理其启动的进程。同一数据目录只运行一个后端进程，不使用多个 uvicorn worker。普通使用可运行 `./scripts/start.sh`，直接访问 8000 端口。
+
+## 职责边界
+
+`workflow.py` 管理对话回合、消息排队、运行器选择、中断和背景保存，不规定科研阶段、评审批准、固定角色或模型输出格式。Agent 决定如何研究用户目标，可以使用自己的规划、skills 和子 agent。协作或自主模式是参与方式的建议，不是后端关卡。
+
+每个项目按运行器保存原生会话 ID。Codex 恢复原 thread；ACP 在运行器支持时加载原 session。会话不支持加载或已不存在时，可借助 `.autoresearch/context.json`、`.autoresearch/conversation.md` 和实际文件建立新会话。认证或网络错误仍按错误处理，不偷偷丢弃原会话重新开始。运行记录区分恢复和重建；这不等于自动恢复外部训练进程。
+
+`GET /api/runtimes` 返回实际检测到的 agent 与模型目录；`?refresh=true` 刷新缓存，不发送模型请求，但上游 CLI 可能生成安装或会话元数据。项目保存偏好的 `runtime`，通过 `PATCH /api/projects/{id}/runtime` 修改后对下一回合生效；当前回合保持已选择的配置。运行记录分别保存请求配置与运行器实际报告的配置。
+
+新项目默认使用自主建议，没有固定步骤额度或回合时限。`max_minutes` 是用户可显式设置的单回合时限，设置修改在后续回合生效。运行中发送的消息排到下一回合；暂停或取消会中断当前回合。服务重启保留中断记录，等待用户明确继续，不自动重跑状态不明的实验。
+
+## 文件与记忆
+
+Agent 的工作目录为 `data/projects/<id>/`。SQLite 保存项目、消息和运行元信息，普通文件保存研究内容。升级保留已有资料、产物、日志和失败记录；`checkpoint.json` 继续作为可读摘要，不是唯一证据来源。
+
+```text
+data/research.sqlite3
+data/projects/<id>/references/          上传原件
+data/projects/<id>/skills/research/     可编辑的初始 SKILL.md
+data/projects/<id>/memory/user.md       用户维护的经验
+data/projects/<id>/memory/agent.md      少量长期经验
+data/projects/<id>/RESEARCH.md          可选项目说明
+data/projects/<id>/.autoresearch/       接续用的聊天和背景
+data/projects/<id>/logs/                运行事件
+data/projects/<id>/artifacts/           既有注册产物
+data/projects/<id>/workspace/           既有实验文件
+data/history/<id>/                     agent 工作目录外的文本版本
+```
+
+`WorkspaceService` 只初始化一次默认文件。用户修改或删除后不会强制恢复。初始 skill 提供研究方法和选择性记忆建议，没有必经顺序、固定格式、记忆条数或质量门槛。用户可在界面编辑这些文件；记忆用来指向长期经验及证据，不能代替原始数据。
+
+文件 API 动态列出真实文件，跳过内部和依赖目录，拒绝通过符号链接越界。UTF-8 文本编辑上限为 2 MiB，保存时用预期 SHA-256 检测冲突；缺少哈希表示只能新建。界面保存会保留文本版本；回合前后也会捕获 skills、memory 和 `RESEARCH.md` 的变化，不复制全部大型实验结果。Markdown 使用项目相对链接，例如 `[结果](workspace/results.json)`，可在右侧直接打开。
+
+## 验证
+
+```bash
 .venv/bin/python -m pytest
 cd frontend
 npm run build
+npm run test:e2e
 ```
 
-工作流测试使用明确的 FakeRunner，检查决定边界、证据保存、取消与恢复；它们验证编排，不验证科研结论。真实模型接入验证需单独执行，会消耗所选 agent 的账号额度。Codex 已完成真实 CLI 目录验证；新增三家运行器均尚未完成真实账号的模型调用验证。状态探测不发送模型请求，但上游 CLI 可能生成安装或会话元数据，并非绝对只读。
+浏览器检查使用独立测试服务和数据目录。默认使用 macOS 本机 Chrome，也可通过 `CHROME_BIN` 指定浏览器，或安装 Playwright Chromium（`npx playwright install chromium`）。单元、协议和流程测试使用明确的 fixture，不代表科研结论；以当前测试输出为准，不依赖固定数量。
 
-验收请以当前代码的测试输出为准：运行上面的后端／协议测试和前端构建，再按下面的命令复跑浏览器交互测试。需要核验真实 Codex 执行时，再单独选择合成基线检查；不要把固定测试数量或预置样例当作验证结果。这些检查不覆盖多日科研运行或完整真实研究项目的效果。模型服务可能连接重试，平台会保存重试状态与停止原因。
+需要真实 Codex 调用时，可在服务运行期间从仓库根目录显式执行 `.venv/bin/python tests/live_codex_smoke.py --run-live`。它会消耗账号额度，创建一个小型测试项目，并输出项目、运行和文件标识供检查。需要核对实际数据和报告，不能仅凭回合结束断定实验有效。Qwen Code、Kimi Code 和 WorkBuddy 有协议测试，本次发布尚无真实账号模型调用验证。
 
-需要复跑时，在开发服务运行期间执行 `cd frontend && npm run test:e2e`。浏览器测试默认使用 macOS 的本机 Chrome；其他环境可通过 `CHROME_BIN` 指定浏览器，或安装 Playwright 对应 Chromium。真实执行测试须显式运行 `.venv/bin/python tests/live_codex_smoke.py --run-live`。
+## 执行与打包
+
+不同运行器的原生会话配置和工具能力不同。应用保留受支持的原生工具和 skills，在平台需要时使用受控命令执行。缺少所需沙箱会阻止执行，不自动降级为无限权限。模型服务连接与本地命令沙箱分开；具体能力、长命令处理和操作系统要求见 [RUNTIMES.md](RUNTIMES.md)。
+
+服务为单用户本地工具，远端使用时通过 SSH 转发访问。关闭网页不会停止研究，停止服务会中断其管理的工作。文件和对话继续保留；恢复前需核对实际进程状态，不能假定训练作业仍在运行。
+
+```bash
+python3 scripts/package.py --list
+python3 scripts/package.py
+```
+
+打包器使用明确的文件白名单，检查符号链接、个人路径和可识别的凭据，再在 `dist/` 生成源码 ZIP 与 SHA-256。研究笔记、参考仓库、账号、运行数据、已安装依赖和构建缓存均不进入发布包。解压后通过 `setup.sh` 构建界面。

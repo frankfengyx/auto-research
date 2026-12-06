@@ -38,6 +38,7 @@ async function fixture(page: Page, running = true) {
     const request = route.request(), path = new URL(request.url()).pathname
     requests.push({ method: request.method(), path })
     if (request.method() !== 'GET') return route.fulfill({ status: 405, json: { detail: 'This fixture accepts GET only.' } })
+    if (path.endsWith('/files')) return route.fulfill({ json: { files: [], truncated: false } })
     if (path === '/api/runtimes') return route.fulfill({ json: { runtimes: [{
       id: 'codex', name: 'Codex', installed: true, ready: true, default_model: runtime.model,
       default_provider: 'openai', default_effort: 'medium',

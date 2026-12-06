@@ -15,6 +15,7 @@ FAKE_CLI = r'''#!/usr/bin/env python3
 import json,os,sys
 from pathlib import Path
 MODE = __MODE__
+THREAD='thread-'+str(os.getpid())
 LOG = Path(__LOG__)
 if '--version' in sys.argv:
  print('codex-cli test-protocol-1'); sys.exit(0)
@@ -27,8 +28,8 @@ def send(x): print(json.dumps(x),flush=True)
 def event(method,params): send({'method':method,'params':params})
 def finish(status='completed'):
  item={'id':'answer','type':'agentMessage','text':'{"decision":"go"}','phase':'final_answer'}
- event('item/completed',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':item})
- event('turn/completed',{'threadId':'thread-'+str(os.getpid()),'turn':{'id':'turn-1','items':[],'status':status}})
+ event('item/completed',{'threadId':THREAD,'turnId':'turn-1','item':item})
+ event('turn/completed',{'threadId':THREAD,'turn':{'id':'turn-1','items':[],'status':status}})
 for line in sys.stdin:
  msg=json.loads(line)
  with LOG.open('a') as f: f.write(json.dumps(msg)+'\n')
@@ -49,12 +50,18 @@ for line in sys.stdin:
  elif method=='thread/start':
   if MODE=='rpc_error':
    send({'id':rid,'error':{'code':-32602,'message':'Invalid sandbox config'}})
-  else: send({'id':rid,'result':{'thread':{'id':'thread-'+str(os.getpid())}}})
+  else: send({'id':rid,'result':{'thread':{'id':THREAD}}})
+ elif method=='thread/resume':
+  if MODE=='resume_missing':send({'id':rid,'error':{'code':-32600,'message':'thread not found'}})
+  elif MODE=='resume_auth':send({'id':rid,'error':{'code':-32600,'message':'Authentication failed'}})
+  else:
+   THREAD=msg['params']['threadId']
+   send({'id':rid,'result':{'thread':{'id':THREAD}}})
  elif method=='turn/start':
   if MODE=='eof': sys.exit(2)
   if MODE=='invalid_json': print('not json',flush=True); continue
   # Notifications deliberately arrive before the response to test buffering.
-  event('item/agentMessage/delta',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','itemId':'answer','delta':'{"decision":'})
+  event('item/agentMessage/delta',{'threadId':THREAD,'turnId':'turn-1','itemId':'answer','delta':'{"decision":'})
   send({'id':rid,'result':{'turn':{'id':'turn-1','items':[],'status':'inProgress'}}})
   if MODE in ('hang','ignore_interrupt'): continue
   if MODE=='approval':
@@ -64,17 +71,19 @@ for line in sys.stdin:
   if MODE=='unknown_request':
    send({'id':900,'method':'example/unsupported','params':{}}); continue
   if MODE=='model_error':
-   event('error',{'threadId':'thread-'+str(os.getpid()),'error':{'message':'Model unavailable'},'willRetry':False}); continue
+   event('error',{'threadId':THREAD,'error':{'message':'Model unavailable'},'willRetry':False}); continue
   if MODE=='sandbox_failure':
-   event('item/completed',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':{'type':'commandExecution','status':'failed','aggregatedOutput':'bwrap: No permissions to create a new namespace'}})
+   event('item/completed',{'threadId':THREAD,'turnId':'turn-1','item':{'type':'commandExecution','status':'failed','aggregatedOutput':'bwrap: No permissions to create a new namespace'}})
   if MODE=='mcp_approval_failure':
-   event('item/completed',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':{'type':'mcpToolCall','status':'failed','error':{'message':'MCP tool call requires approval, but approval policy is never'}}})
+   event('item/completed',{'threadId':THREAD,'turnId':'turn-1','item':{'type':'mcpToolCall','status':'failed','error':{'message':'MCP tool call requires approval, but approval policy is never'}}})
+  if MODE in ('sandbox_failure','mcp_approval_failure'):
+   event('item/completed',{'threadId':THREAD,'turnId':'turn-1','item':{'id':'recovery-tool','type':'mcpToolCall','status':'completed','result':{'content':[{'type':'text','text':'Alternative tool completed successfully'}]}}})
   if MODE=='retry':
    print(json.dumps({'target':'codex_core::responses_retry','fields':{'retries':1,'max_retries':5,'sampling_error':'request timed out','secret':'must-not-leak'}}),file=sys.stderr,flush=True)
    continue
-  event('item/started',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':{'type':'reasoning','id':'r','text':'internal'}})
-  event('item/completed',{'threadId':'thread-'+str(os.getpid()),'turnId':'turn-1','item':{'type':'agentMessage','id':'comment','text':'Working...','phase':'commentary'}})
-  event('thread/tokenUsage/updated',{'threadId':'thread-'+str(os.getpid()),'tokenUsage':{'total':{'totalTokens':10}}})
+  event('item/started',{'threadId':THREAD,'turnId':'turn-1','item':{'type':'reasoning','id':'r','text':'internal'}})
+  event('item/completed',{'threadId':THREAD,'turnId':'turn-1','item':{'type':'agentMessage','id':'comment','text':'Working...','phase':'commentary'}})
+  event('thread/tokenUsage/updated',{'threadId':THREAD,'tokenUsage':{'total':{'totalTokens':10}}})
   finish()
  elif method=='turn/interrupt':
   if MODE=='ignore_interrupt': continue
@@ -125,19 +134,17 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("initialized", requests)
         thread = requests["thread/start"]
         self.assertEqual(thread["approvalPolicy"], "never")
-        self.assertEqual(thread["config"]["project_doc_max_bytes"], 0)
-        self.assertFalse(thread["config"]["mcp_servers"]["external"]["enabled"])
-        self.assertFalse(thread["config"]["skills"]["include_instructions"])
-        self.assertEqual(thread["config"]["web_search"], "disabled")
+        # Native skills, project instructions, MCP and web defaults are inherited.
+        self.assertEqual(thread["config"], {})
         turn = requests["turn/start"]
         self.assertEqual(turn["outputSchema"], schema)
-        self.assertEqual(turn["effort"], "medium")
+        self.assertNotIn("effort", turn)
         self.assertEqual(turn["sandboxPolicy"]["writableRoots"], [str(self.root.resolve())])
         self.assertFalse(turn["sandboxPolicy"]["networkAccess"])
         self.assertTrue(turn["sandboxPolicy"]["excludeSlashTmp"])
         self.assert_reaped()
 
-    async def test_each_role_gets_fresh_thread_and_reviewer_is_readonly(self):
+    async def test_no_session_id_starts_new_threads_and_roles_keep_workspace_capabilities(self):
         runner = self.runner()
         a = await runner.run(self.root, "Write", self.event, self.cancel)
         b = await runner.run(self.root, "Review", self.event, self.cancel, role="reviewer")
@@ -146,9 +153,35 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([x for x in requests if x.get("method") == "thread/start"]), 2)
         self.assertFalse(any(x.get("method") in {"thread/resume", "thread/fork"} for x in requests))
         last = [x for x in requests if x.get("method") == "turn/start"][-1]
-        self.assertEqual(last["params"]["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+        self.assertEqual(last["params"]["sandboxPolicy"]["type"], "workspaceWrite")
         threads = [x for x in requests if x.get("method") == "thread/start"]
-        self.assertEqual(threads[-1]["params"]["config"]["web_search"], "live")
+        self.assertNotIn("web_search", threads[-1]["params"]["config"])
+
+    async def test_existing_session_resumes_without_replaying_or_starting_a_new_thread(self):
+        result = await self.runner().run(self.root, "Continue", self.event, self.cancel, thread_id="persisted-thread")
+        self.assertIsNone(result.error)
+        self.assertEqual(result.thread_id, "persisted-thread")
+        self.assertEqual(result.session_continuity, "resumed")
+        methods = [m.get("method") for m in self.requests()]
+        self.assertIn("thread/resume", methods)
+        self.assertNotIn("thread/start", methods)
+        resume = next(m["params"] for m in self.requests() if m.get("method") == "thread/resume")
+        self.assertTrue(resume["excludeTurns"])
+        turn = next(m["params"] for m in self.requests() if m.get("method") == "turn/start")
+        self.assertNotIn("outputSchema", turn)
+        self.assertEqual(self.events[0]["type"], "session")
+
+    async def test_only_explicit_missing_session_recreates(self):
+        missing = await self.runner("resume_missing").run(self.root, "Continue", self.event, self.cancel, thread_id="old")
+        self.assertIsNone(missing.error)
+        self.assertEqual(missing.session_continuity, "recreated")
+        self.assertTrue(any(m.get("method") == "thread/start" for m in self.requests()))
+        failed = await self.runner("resume_auth").run(self.root, "Continue", self.event, self.cancel, thread_id="old")
+        self.assertIn("Authentication", failed.error)
+        self.assertFalse(any(m.get("method") in {"thread/start", "turn/start"} for m in self.requests()))
+
+    def test_no_implicit_turn_timeout(self):
+        self.assertIsNone(self.runner().timeout_seconds)
 
     async def test_status_never_starts_a_thread_or_exposes_account_identity(self):
         status = await self.runner().status()
@@ -261,16 +294,32 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests["thread/start"]["config"]["web_search"], "disabled")
         self.assertEqual(requests["turn/start"]["effort"], "low")
 
-    async def test_sandbox_failure_cannot_be_followed_by_false_success(self):
+    async def test_single_sandbox_tool_failure_allows_native_recovery(self):
         result = await self.runner("sandbox_failure").run(self.root, "x", self.event, self.cancel)
-        self.assertIn("Local execution was blocked", result.error)
-        self.assertNotIn("completed", [event["type"] for event in self.events])
+        self.assertIsNone(result.error)
+        self.assertEqual(result.text, '{"decision":"go"}')
+        failed = [e for e in self.events if e.get("payload", {}).get("item", {}).get("status") == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["payload"]["item"]["type"], "commandExecution")
+        recovered = [e for e in self.events if e.get("payload", {}).get("item", {}).get("id") == "recovery-tool"]
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0]["payload"]["item"]["status"], "completed")
+        self.assertIn("completed", [e["type"] for e in self.events])
+        warnings = [e for e in self.events if e["type"] == "warning"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["payload"]["message"], "Local tool failed; agent may attempt another available method.")
+        self.assertNotIn("error", [e["type"] for e in self.events])
 
-    async def test_mcp_approval_failure_is_failed_and_preserves_tool_event(self):
+    async def test_single_mcp_approval_failure_preserves_error_and_allows_another_tool(self):
         result = await self.runner("mcp_approval_failure").run(self.root, "x", self.event, self.cancel)
-        self.assertIn("tool approval configuration", result.error)
-        self.assertTrue(any(e.get("payload", {}).get("item", {}).get("type") == "mcpToolCall" for e in self.events))
-        self.assertNotIn("completed", [e["type"] for e in self.events])
+        self.assertIsNone(result.error)
+        failed = [e for e in self.events if e.get("payload", {}).get("item", {}).get("status") == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("requires approval", failed[0]["payload"]["item"]["error"]["message"])
+        self.assertTrue(any(e.get("payload", {}).get("item", {}).get("id") == "recovery-tool" for e in self.events))
+        self.assertIn("warning", [e["type"] for e in self.events])
+        self.assertIn("completed", [e["type"] for e in self.events])
+        self.assert_reaped()
 
     def test_reading_old_failure_logs_does_not_fail_a_new_run(self):
         old_error = "bwrap: No permissions to create a new namespace"
@@ -299,13 +348,13 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(thread["config"]["features"]["shell_tool"])
         self.assertTrue(thread["config"]["mcp_servers"]["autoresearch"]["required"])
         self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["tools"],
-                         {"execute": {"approval_mode": "approve"}})
-        self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["enabled_tools"], ["execute"])
+                         {name: {"approval_mode": "approve"} for name in ("execute", "job_status", "job_cancel")})
+        self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["enabled_tools"], ["execute", "job_status", "job_cancel"])
         self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["args"][-1], "write")
         self.assertEqual(requests["turn/start"]["sandboxPolicy"]["type"], "readOnly")
 
     async def test_failed_execution_probe_is_not_ready(self):
-        with patch("autoresearch.runner.sys.platform", "linux"), \
+        with patch.dict(os.environ, {"AUTORESEARCH_EXECUTION_BACKEND": "landlock"}), \
              patch("autoresearch.runner.execution_preflight", new_callable=AsyncMock,
                    side_effect=RuntimeError("Execution sandbox unavailable")):
             status = await self.runner().status()

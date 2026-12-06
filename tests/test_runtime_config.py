@@ -30,7 +30,7 @@ class ConfiguredFixture(FixtureRunner):
                 "capabilities": {"effort": True, "model_listing": True}}
 
     async def run(self, **kwargs):
-        context = json.loads((kwargs["cwd"] / "project_context.json").read_text())
+        context = json.loads((kwargs["cwd"] / ".autoresearch/context.json").read_text())
         self.ledger.append({"runtime": deepcopy(self.runtime), "role": kwargs["role"], "project": context["project"]})
         if self.blocked:
             await kwargs["cancel_event"].wait()
@@ -82,33 +82,28 @@ def test_catalog_preferences_and_uninstalled_selection_do_not_run(tmp_path):
         assert client.patch(f"/api/projects/{pid}/runtime", json={"agent": "codex", "model": "x\ncmd"}).status_code == 422
 
 
-def test_batch_freezes_default_across_decisions_and_restart(tmp_path):
-    app, ledger = fixture_app(tmp_path, action="propose")
+def test_runtime_changes_apply_next_turn_and_each_agent_keeps_own_session(tmp_path):
+    app, ledger = fixture_app(tmp_path)
     with TestClient(app) as client:
         pid = create(client)
-        client.post(f"/api/projects/{pid}/messages", json={"content": "Explore ideas"})
-        detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "waiting_decision")
-        decision = next(d for d in detail["decisions"] if d["status"] == "pending")
-        assert detail["project"]["batch_runtime"]["model"] == "configured-a"
+        client.post(f"/api/projects/{pid}/messages", json={"content": "First turn"})
+        detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "idle")
+        first_thread = detail["runs"][0]["thread_id"]
+        assert detail["runs"][0]["resolved_runtime"]["model"] == "configured-a"
         client.patch(f"/api/projects/{pid}/runtime", json=config("recommended-b", "qwen", "high"))
-        after = client.get(f"/api/projects/{pid}").json()
-        assert after["decisions"] == detail["decisions"]
-        assert after["project"]["budget_used_steps"] == 2
-        assert all(r["requested_runtime"]["model"] is None for r in after["runs"])
-        assert all(r["resolved_runtime"]["model"] == "configured-a" for r in after["runs"])
-    app2, restarted = fixture_app(tmp_path, action="propose")
+        client.post(f"/api/projects/{pid}/messages", json={"content": "Switch agent"})
+        detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "idle")
+        assert ledger[-1]["runtime"]["agent"] == "qwen"
+        assert detail["runs"][-1]["resolved_runtime"]["effort"] == "high"
+        assert set(detail["project"]["sessions"]) == {"codex", "qwen"}
+        client.patch(f"/api/projects/{pid}/runtime", json=config("configured-a"))
+    app2, ledger2 = fixture_app(tmp_path)
     with TestClient(app2) as client:
-        assert restarted == []
-        client.post(f"/api/projects/{pid}/control", json={"action": "resume"})
-        assert restarted == []  # Waiting for the original decision is preserved.
-        client.post(f"/api/projects/{pid}/decisions/{decision['id']}", json={"option_id": "idea_a"})
-        detail = wait_detail(client, pid, lambda d: any(x["type"] == "full_experiment" for x in d["decisions"]))
-        assert all(call["runtime"]["agent"] == "codex" and call["runtime"]["model"] == "configured-a" for call in restarted)
-        assert [call["role"] for call in restarted] == ["worker", "reviewer"]
-        client.post(f"/api/projects/{pid}/messages", json={"content": "Explore a new direction"})
-        detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "waiting_decision" and d["project"]["round_number"] == 2)
-        assert all(call["runtime"]["agent"] == "qwen" and call["runtime"]["model"] == "recommended-b" for call in restarted[-2:])
-        assert detail["project"]["batch_runtime"]["effort"] == "high"
+        assert not ledger2
+        client.post(f"/api/projects/{pid}/messages", json={"content": "Back to Codex"})
+        detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "idle")
+        assert detail["runs"][-1]["thread_id"] == first_thread
+        assert len(detail["runs"]) == 3
 
 
 def test_queued_task_keeps_snapshot_and_projects_do_not_leak(tmp_path):

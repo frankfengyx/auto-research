@@ -5,18 +5,19 @@ import hashlib
 import json
 import mimetypes
 import os
-import re
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .store import Store, atomic_text, now, uid
 from .workflow import Engine
+from .workspace import WorkspaceConflict
 from .i18n import DEMO_PLAN_ZH, Language, request_language, translate
 from .runtime import RuntimeConfig, RuntimeManager
 
@@ -24,11 +25,21 @@ from .runtime import RuntimeConfig, RuntimeManager
 class ProjectInput(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     goal: str = Field(default="", max_length=12000)
-    mode: str = "collaborative"
-    max_steps: int = Field(default=8, ge=1, le=30)
-    max_minutes: int = Field(default=20, ge=1, le=120)
+    mode: str = "autonomous"
+    max_minutes: int | None = Field(default=None, ge=1, le=10080)
     language: Language = "zh"
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+
+
+class SettingsInput(BaseModel):
+    mode: str
+    max_minutes: int | None = Field(default=None, ge=1, le=10080)
+
+
+class FileInput(BaseModel):
+    path: str = Field(min_length=1, max_length=2000)
+    text: str = Field(max_length=2 * 1024 * 1024)
+    expected_sha256: str | None = None
 
 
 class MessageInput(BaseModel):
@@ -57,11 +68,12 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         engine.stopping = False
+        store.migrate_projects()
         store.recover()
         yield
         await engine.shutdown()
 
-    app = FastAPI(title="Auto Research", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Auto Research", version="0.3.0", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
     app.state.store = store
     app.state.engine = engine
@@ -90,37 +102,29 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
             raise HTTPException(404, "记录不存在")
         return obj
 
-    def checked_path(pid: str, relative: str) -> Path:
-        try:
-            path = store.safe_path(pid, relative)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
-        if not path.is_file():
-            raise HTTPException(404, "文件不存在")
-        return path
-
     def make_project(payload: ProjectInput, is_demo=False) -> dict:
         if payload.mode not in ("collaborative", "autonomous"):
             raise HTTPException(422, "mode须为collaborative或autonomous")
         if not payload.name.strip():
             raise HTTPException(422, "项目名称不能为空")
         p = store.put("project", {"id": uid("proj"), "name": payload.name.strip(), "goal": payload.goal,
-            "mode": payload.mode, "language": payload.language, "status": "idle", "current_stage": "intake", "created_at": now(),
+            "mode": payload.mode, "language": payload.language, "status": "idle", "current_stage": "research", "created_at": now(),
             "runtime": payload.runtime.model_dump(), "batch_runtime": None,
             "batch_requested_runtime": None, "batch_runtime_resolved": False,
-            "plan_version": 1, "max_steps": payload.max_steps, "max_minutes": payload.max_minutes,
+            "plan_version": 1, "max_minutes": payload.max_minutes, "workspace_version": 1, "sessions": {},
             "budget_used_steps": 0, "run_seconds": 0, "pause_requested": False, "pending_message": None,
             "total_run_count": 0, "total_run_seconds": 0, "round_number": 0,
             "pipeline": {}, "is_demo": is_demo})
-        store.project_dir(p["id"])
-        store.message(p["id"], "assistant", store.text(p["id"], "这个项目已创建。上传资料并描述你想研究的问题；我会先区分问答、方案探索与实验请求。")
-            + store.text(p["id"], "你选择了有界自主推进：在本项目调用与时间上限内，可自主选择方向并进入实验。" if payload.mode == "autonomous" else "关键节点协作模式会等待你选择方向，并在扩大实验前确认。"), agent_role="lead")
+        engine.files.ensure(p["id"])
+        store.message(p["id"], "assistant", engine.text(p["id"],
+            "项目已创建。可以添加资料并告诉我你的目标；研究指导和两份经验笔记都可以随时编辑。",
+            "Project created. Add references and describe your goal. The research skill and both memory files are editable."), agent_role="system")
         store.checkpoint(p["id"])
         return p
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": "0.2.0"}
+        return {"ok": True, "version": "0.3.0"}
 
     @app.get("/api/status")
     async def status():
@@ -128,8 +132,8 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
             codex = await runtimes.catalog("codex")
         except Exception as exc:
             codex = {"available": False, "error": str(exc)}
-        return {"codex": codex, "version": "0.2.0", "limits": {"project_concurrency": 1,
-                "global_concurrency": 2, "max_run_seconds": 600, "upload_mb": 20,
+        return {"codex": codex, "version": "0.3.0", "limits": {"project_concurrency": 1,
+                "global_concurrency": 2, "max_run_seconds": None, "upload_mb": 20,
                 "external_background_jobs": False, "local_only": True}}
 
     @app.get("/api/runtimes")
@@ -150,6 +154,68 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
         updated = store.update(pid, runtime=payload.model_dump())
         store.checkpoint(pid)
         return updated
+
+    @app.patch("/api/projects/{pid}/settings")
+    async def settings(pid: str, payload: SettingsInput):
+        project(pid)
+        if payload.mode not in ("collaborative", "autonomous"):
+            raise HTTPException(422, "mode须为collaborative或autonomous")
+        updated = store.update(pid, mode=payload.mode, max_minutes=payload.max_minutes)
+        store.checkpoint(pid)
+        return updated
+
+    async def file_call(pid, method, *args):
+        project(pid)
+        try:
+            await asyncio.to_thread(engine.files.ensure, pid)
+            return await asyncio.to_thread(method, pid, *args)
+        except WorkspaceConflict as exc:
+            raise HTTPException(409, str(exc))
+        except FileNotFoundError:
+            raise HTTPException(404, "文件不存在")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/projects/{pid}/files")
+    async def files(pid: str):
+        return await file_call(pid, engine.files.list_files)
+
+    @app.get("/api/projects/{pid}/file")
+    async def file(pid: str, path: str):
+        return await file_call(pid, engine.files.read_file, path)
+
+    @app.put("/api/projects/{pid}/file")
+    async def write_file(pid: str, payload: FileInput):
+        result = await file_call(pid, engine.files.write_file, payload.path, payload.text, payload.expected_sha256)
+        store.event(pid, "file_edited", payload.path, path=payload.path)
+        return result
+
+    @app.get("/api/projects/{pid}/file/versions")
+    async def versions(pid: str, path: str):
+        return await file_call(pid, engine.files.versions, path)
+
+    @app.get("/api/projects/{pid}/file/version")
+    async def version(pid: str, path: str, id: str):
+        return await file_call(pid, engine.files.read_version, path, id)
+
+    async def download(pid: str, path: str, filename: str | None = None):
+        stream = await file_call(pid, engine.files.open_download, path)
+        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        inline = mime in {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp"}
+        async def chunks():
+            try:
+                while block := await asyncio.to_thread(stream.read, 64 * 1024):
+                    yield block
+            finally:
+                stream.close()
+        disposition = "inline" if inline else "attachment"
+        return StreamingResponse(chunks(), media_type=mime, headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(filename or Path(path).name)}"})
+
+    @app.get("/api/projects/{pid}/file/raw")
+    async def raw_file(pid: str, path: str):
+        return await download(pid, path)
 
     @app.get("/api/projects/{pid}")
     async def detail(pid: str):
@@ -178,17 +244,13 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
         msg = store.message(pid, "user", content)
         if p["is_demo"]:
             store.message(pid, "assistant", store.text(pid, "这是演示项目，消息已保存在本地，但不会调用Codex或执行实验。请创建真实项目来运行研究。"), agent_role="lead")
-        elif len(content) < 100 and re.search(r"进展|状态|到哪|完成了吗|还要多久|做得怎么样|现在怎么样|跑完|\b(status|progress)\b|how is it going|are (?:we|you) done", content, re.I) and not re.search(r"改|换|停止|取消|新方向|执行|\b(change|switch|stop|cancel|execute|run|start)\b", content, re.I):
-            store.message(pid, "assistant", store.text(pid, "当前状态：{status}；阶段：{stage}；已使用 {used}/{maximum} 次agent调用。详细运行与证据可在左侧查看。", status=p["status"], stage=p["current_stage"], used=p["budget_used_steps"], maximum=p["max_steps"]), agent_role="lead")
         else:
-            engine.begin_message(pid, content)
-        return msg
+            engine.begin_message(pid, content, msg["id"])
+        return store.get(msg["id"], "message")
 
     @app.post("/api/projects/{pid}/references", status_code=201)
     async def references(pid: str, files: list[UploadFile] = File(...)):
         p = project(pid)
-        if engine.active(pid):
-            raise HTTPException(409, "当前步骤运行中，先暂停并等待步骤结束后再添加资料，避免修改正在读取的输入")
         if len(files) > 20:
             raise HTTPException(413, "每次最多上传20个文件")
         pending = []
@@ -201,60 +263,49 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
             if len(data) > 20 * 1024 * 1024:
                 raise HTTPException(413, "单文件最大20MB")
             pending.append((filename, data, file.content_type))
-        # Upload reads yield to the event loop: recheck before mutating project inputs.
-        if engine.active(pid):
-            raise HTTPException(409, "上传期间项目已开始运行，请在当前步骤结束后重试")
         p = project(pid)
         refs = []
         for original, data, mime in pending:
             ident = uid("ref")
             filename = f"{ident}-{original}"
             rel = "references/" + filename
-            path = store.safe_path(pid, rel)
-            path.parent.mkdir(exist_ok=True)
-            path.write_bytes(data)
+            await file_call(pid, engine.files.create_binary, rel, data)
             ref = store.put("reference", {"id": ident, "project_id": pid, "name": original,
                 "filename": filename, "path": rel, "size": len(data), "mime_type": mime or mimetypes.guess_type(original)[0],
                 "sha256": hashlib.sha256(data).hexdigest(), "source": "user_upload", "version": 1,
                 "created_at": now(), "is_demo": p["is_demo"]})
             refs.append(ref)
         if refs:
-            engine.invalidate_decisions(pid)
-            store.update(pid, plan_version=p["plan_version"] + 1, pipeline={"next_stage": None}, status="idle")
-            store.message(pid, "assistant", store.text(pid, "已保存{count}份原始资料。资料内容仅作研究证据；请在聊天中说明如何使用。原计划中的待答决定已过期。", count=len(refs)), agent_role="lead")
+            store.message(pid, "assistant", engine.text(pid,
+                f"已保存 {len(refs)} 份资料。可以在对话里说明如何使用。",
+                f"Saved {len(refs)} reference files. Describe how you want to use them in chat."), agent_role="system")
             store.checkpoint(pid)
         return refs
 
     @app.get("/api/projects/{pid}/references/{rid}")
     async def reference_preview(pid: str, rid: str, request: Request):
         ref = owned(pid, rid, "reference")
-        path = checked_path(pid, ref["path"])
-        mime = mimetypes.guess_type(ref["name"])[0] or ref.get("mime_type") or "application/octet-stream"
-        previewable = mime.startswith("text/") or mime in ("application/json", "application/xml", "application/javascript") or Path(ref["name"]).suffix.lower() in (".md", ".py", ".yaml", ".yml", ".toml", ".log", ".ipynb")
-        if previewable and path.stat().st_size > 2 * 1024 * 1024:
-            return {"text": translate(request_language(request.headers.get("accept-language")), "文件超过2MB，请下载查看完整内容。"), "content_type": mime, "reference": ref, "previewable": False}
-        return {"text": path.read_text(encoding="utf-8", errors="replace") if previewable else "",
-                "content_type": mime, "reference": ref, "previewable": previewable}
+        file = await file_call(pid, engine.files.read_file, ref["path"])
+        return {"text": file["text"], "content_type": file["mime_type"], "reference": ref,
+                "previewable": file["previewable"]}
 
     @app.get("/api/projects/{pid}/references/{rid}/raw")
     async def reference_raw(pid: str, rid: str):
         ref = owned(pid, rid, "reference")
-        return FileResponse(checked_path(pid, ref["path"]), filename=ref["name"], headers={"X-Content-Type-Options": "nosniff"})
+        return await download(pid, ref["path"], ref["name"])
 
     @app.get("/api/projects/{pid}/artifacts/{aid}")
     async def artifact(pid: str, aid: str):
         art = owned(pid, aid, "artifact")
-        path = checked_path(pid, art["path"])
-        if path.stat().st_size > 10 * 1024 * 1024:
+        file = await file_call(pid, engine.files.read_file, art["path"])
+        if not file["previewable"]:
             raise HTTPException(413, "文件过大，请下载查看")
-        text = path.read_bytes().decode("utf-8", errors="replace")
-        return {"text": text, "content_type": art["mime_type"], "artifact": art}
+        return {"text": file["text"], "content_type": art["mime_type"], "artifact": art}
 
     @app.get("/api/projects/{pid}/artifacts/{aid}/raw")
     async def artifact_raw(pid: str, aid: str):
         art = owned(pid, aid, "artifact")
-        return FileResponse(checked_path(pid, art["path"]), filename=art["filename"],
-                            media_type=art["mime_type"], headers={"X-Content-Type-Options": "nosniff"})
+        return await download(pid, art["path"], art["filename"])
 
     @app.post("/api/projects/{pid}/decisions/{did}")
     async def resolve(pid: str, did: str, payload: DecisionInput):
@@ -272,63 +323,32 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
             raise HTTPException(409, str(exc))
         if not changed:
             return decision
-        pipeline = p.get("pipeline", {})
-        choice = payload.option_id
-        store.message(pid, "user", store.text(pid, "选择：{label}", label=next(o["label"] for o in decision["options"] if o["id"] == choice)), decision_id=did)
+        label = next(o["label"] for o in decision["options"] if o["id"] == payload.option_id)
+        content = store.text(pid, "选择：{label}", label=label)
+        msg = store.message(pid, "user", content, decision_id=did)
         if p["is_demo"]:
-            store.message(pid, "assistant", store.text(pid, "演示选择已保存。这不会执行实验或调用Codex。"), agent_role="lead")
+            store.message(pid, "assistant", store.text(pid, "演示选择已保存。这不会执行实验或调用Codex。"), agent_role="system")
             store.update(pid, status="idle")
-        elif choice == "defer":
-            store.update(pid, status="paused", pause_requested=True)
         else:
-            if decision["type"] == "direction":
-                pipeline["selected_idea"] = next(i for i in pipeline["lead"]["ideas"] if i["id"] == choice)
-                pipeline["next_stage"] = "pilot"
-            elif choice == "full":
-                pipeline.update(next_stage="full", full_authorized=True)
-            else:
-                pipeline["next_stage"] = "report"
-            store.update(pid, pipeline=pipeline)
-            engine.start(pid)
+            engine.begin_message(pid, content, msg["id"])
         store.checkpoint(pid)
         return decision
 
     @app.post("/api/projects/{pid}/control")
     async def control(pid: str, payload: ControlInput):
         p = project(pid)
-        if payload.action == "pause":
-            store.update(pid, pause_requested=True, status="running" if engine.active(pid) else "paused")
-            store.message(pid, "assistant", store.text(pid, "已暂停后续调度。当前步骤会继续到本轮结束。" if engine.active(pid) else "已暂停；资料与检查点已保存。"), agent_role="lead")
-        elif payload.action == "cancel":
-            if engine.active(pid):
-                store.update(pid, pause_requested=True)
-                store.message(pid, "assistant", store.text(pid, "正在请求中断当前agent，等待运行器确认退出。已有产物保留。"), agent_role="lead")
-                engine.cancel(pid)
-            else:
-                store.update(pid, status="cancelled", pause_requested=True)
-            engine.invalidate_decisions(pid)
+        if payload.action in ("pause", "cancel"):
+            engine.cancel(pid, "paused" if payload.action == "pause" else "cancelled")
+            store.message(pid, "assistant", engine.text(pid,
+                "已请求中断当前 agent，已有文件与对话会保留。独立外部作业的状态需要另行核对。",
+                "Requested interruption of the agent. Files and conversation are preserved; independently launched external jobs need their own status check."), agent_role="system")
         elif payload.action == "resume":
             if engine.active(pid):
                 raise HTTPException(409, "当前步骤尚未退出，不能重复启动")
             if p["is_demo"]:
                 store.update(pid, status="idle", pause_requested=False)
-                store.message(pid, "assistant", store.text(pid, "演示项目已恢复显示，不会执行任务。"), agent_role="lead")
-            elif any(d["status"] == "pending" for d in store.list("decision", pid)) and not p.get("pending_message"):
-                store.update(pid, status="waiting_decision", pause_requested=False)
             else:
-                pipeline = p.get("pipeline", {})
-                if p.get("pending_message") or p["status"] in ("interrupted", "failed", "cancelled"):
-                    # Always re-plan after ambiguous execution. Never replay the prior command automatically.
-                    user_message = p.get("pending_message") or store.text(pid, "用户要求继续。请先核对已有产物和中断任务，不重复执行无法确认状态的实验；若需要重试须说明理由并形成新的可检查计划。")
-                    pipeline = {"next_stage": "lead", "user_message": user_message, "recovery": True}
-                    if p.get("pending_message"):
-                        engine.reset_round_budget(pid)
-                    engine.invalidate_decisions(pid)
-                    store.update(pid, plan_version=p["plan_version"] + 1, pending_message=None)
-                elif not pipeline.get("next_stage") or pipeline.get("next_stage", "").startswith("await_"):
-                    pipeline = {"next_stage": "lead", "user_message": store.text(pid, "用户希望继续，请结合历史进展提出下一步。")}
-                store.update(pid, pipeline=pipeline)
-                engine.start(pid)
+                engine.resume(pid)
         else:
             raise HTTPException(422, "action须为pause、resume或cancel")
         store.checkpoint(pid)

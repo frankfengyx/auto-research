@@ -86,7 +86,7 @@ export function ProjectRuntime({ value, batch, runtimes, busy, onSave, onRefresh
 export function RunHistory({ runs, runtimes }: { runs: Run[]; runtimes: RuntimeInfo[] }) {
   const { t } = useI18n()
   if (!runs.length) return null
-  const roleKeys: Record<string, TranslationKey> = { lead: 'role.lead', worker: 'role.worker', reviewer: 'role.reviewer' }
+  const roleKeys: Record<string, TranslationKey> = { researcher: 'role.researcher', lead: 'role.lead', worker: 'role.worker', reviewer: 'role.reviewer' }
   const stateKeys: Record<string, TranslationKey> = { running: 'status.running', completed: 'status.completed', failed: 'status.failed', cancelled: 'status.cancelled', interrupted: 'status.interrupted' }
   return <details className="run-history"><summary>{t('runtime.history', { count: runs.length })}</summary><ol>{runs.map(run => <li key={run.id}>
     <div><strong>{t(roleKeys[run.agent_role || run.role || 'lead'] || 'role.lead')}</strong><span>{stateKeys[run.status] ? t(stateKeys[run.status]) : run.status}</span></div>

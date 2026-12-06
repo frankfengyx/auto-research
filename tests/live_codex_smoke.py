@@ -1,51 +1,52 @@
-"""Explicit, opt-in live test. Not collected by pytest; consumes Codex usage."""
+"""Opt-in real product-chain check against a running server; consumes agent usage."""
 import argparse
-import asyncio
 import json
 from pathlib import Path
-import shutil
-import sys
 import time
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "backend"))
-from autoresearch.runner import CodexRunner
-from autoresearch.workflow import WORKER_SCHEMA
+import urllib.request
 
 
-async def main():
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-live", action="store_true", required=True)
+    parser.add_argument("--url", default="http://127.0.0.1:8000")
+    parser.add_argument("--model")
+    parser.add_argument("--minutes", type=int, default=15)
     args = parser.parse_args()
-    folder = ROOT / "test-results" / f"live-codex-{int(time.time())}"
-    folder.mkdir(parents=True)
-    shutil.copyfile(ROOT / "examples/context-selection/benchmark.py", folder / "benchmark.py")
-
-    async def event(item):
-        if item.get("type") in {"retrying", "error", "started", "completed"}:
-            print(json.dumps({"event": item["type"], "method": item.get("method")}), flush=True)
-
-    result = await CodexRunner(timeout_seconds=180, reasoning_effort="low").run(
-        cwd=folder, role="worker", cancel_event=asyncio.Event(), on_event=event,
-        output_schema=WORKER_SCHEMA,
-        prompt="""这是平台的真实执行连通性验证，不是科研结论。请只在当前目录执行以下一条命令：
-python3 benchmark.py > baseline.json
-不要修改benchmark.py，不联网，不安装依赖，不调用其他agent，不做额外实验。
-读取baseline.json确认输出，然后按要求JSON schema返回中文summary/content，
-evidence只包含baseline.json，成功时outcome为completed；失败如实报告。
-这是6条合成样例，不能声称真实coding agent能力提升。""",
-    )
-    summary = {"error": result.error, "text": result.text, "thread_created": bool(result.thread_id)}
-    (folder / "verification.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2))
-    if result.error:
-        raise RuntimeError(result.error)
-    metrics = json.loads((folder / "baseline.json").read_text())
-    assert metrics["fixture"] == "synthetic-context-selection-v1"
-    assert metrics["n_tasks"] == 6 and abs(metrics["mean_recall"] - 1 / 3) < 1e-12
-    summary["verified_metrics"] = metrics
-    (folder / "verification.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2))
-    print(json.dumps({"ok": True, "evidence": str(folder / "baseline.json"), "mean_recall": metrics["mean_recall"]}))
+    def api(path, data=None, method=None):
+        request = urllib.request.Request(args.url + path, data=json.dumps(data).encode() if data is not None else None,
+                                         headers={"Content-Type": "application/json"}, method=method)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)
+    project = api("/api/projects", {"name": "Live product verification", "mode": "autonomous", "language": "en",
+                    "max_minutes": args.minutes, "runtime": {"agent": "codex", "model": args.model}})
+    pid = project["id"]
+    prefix = f"/api/projects/{pid}"
+    specification = """This is an execution check, not a scientific benchmark. Compare ordinary sum and math.fsum on
+[1e16, 1.0, -1e16], [1.0, 2.0, 3.0], and ten copies of 0.1. Use Decimal.from_float at sufficient
+precision to calculate each represented input's exact sum, measure absolute errors, save the source
+and results.json, and write report.md with methods, the three actual results, limitations and file links.
+Run the implementation, inspect results, and complete the report without a user approval step.
+No third-party dependency, network access or expensive computation is needed for this specific check.
+"""
+    api(prefix + "/file", {"path": "references/check.txt", "text": specification, "expected_sha256": None}, "PUT")
+    api(prefix + "/messages", {"content": "Please complete the experiment in references/check.txt, using the project research guidance as useful. This is a small product verification task."})
+    deadline = time.monotonic() + args.minutes * 60 + 60
+    while time.monotonic() < deadline:
+        detail = api(prefix)
+        if detail["project"]["status"] != "running":
+            break
+        time.sleep(2)
+    else:
+        raise RuntimeError(f"Still running: {pid}; inspect before cancelling")
+    result = {"project_id": pid, "status": detail["project"]["status"],
+              "runs": [{k: r.get(k) for k in ("id", "status", "thread_id", "resolved_runtime", "error")} for r in detail["runs"]],
+              "files": [f["path"] for f in api(prefix + "/files")["files"]]}
+    print(json.dumps(result, indent=2))
+    if result["status"] != "idle" or not any(p.endswith("report.md") for p in result["files"]):
+        raise RuntimeError("Product check did not produce a report; inspect the saved run")
+    print("Inspect the reported result files to verify the measurements; a completed turn alone is not a validated experiment.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
