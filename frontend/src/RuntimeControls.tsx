@@ -47,8 +47,28 @@ export function RuntimeFields({ value, onChange, runtimes, disabled = false }: {
       {efforts.map(effort => <option key={effort} value={effort}>{effortLabel(effort, t)}</option>)}
     </select></div>}
     {!runtimes.length ? <p className="runtime-help">{t('runtime.loading')}</p> : !runtime?.ready ? <p className="runtime-help">{t('runtime.setup', { agent: runtimeName(value, runtimes) })}</p> : !models.length ? <p className="runtime-help">{t('runtime.noModels')}</p> : null}
+    <ExecutionCapabilities runtime={runtime} />
     {runtime?.error && <details className="runtime-diagnostic"><summary>{t(runtimeStatusKey(runtime))}</summary><p>{runtime.error}</p></details>}
   </div>
+}
+
+function ExecutionCapabilities({ runtime }: { runtime?: RuntimeInfo }) {
+  const { t } = useI18n()
+  const gpu = runtime?.execution?.gpu_details
+  if (!gpu) return null
+  const framework = gpu.framework
+  const frameworkStatus = framework.compute_ok ? 'runtime.gpuComputeVerified' : framework.status === 'not_installed' ? 'runtime.gpuFrameworkMissing' : framework.status === 'not_checked' ? 'runtime.gpuUnchecked' : 'runtime.gpuFrameworkUnavailable'
+  return <details className="runtime-diagnostic runtime-resources">
+    <summary>{t('runtime.resources')} · {t(gpu.driver.available ? 'runtime.gpuAccessible' : 'runtime.gpuUnavailable')}</summary>
+    <dl>
+      <div><dt>{t('runtime.gpuHardware')}</dt><dd>{t(gpu.physical_present ? 'runtime.gpuDetected' : 'runtime.gpuNotDetected')}</dd></div>
+      <div><dt>{t('runtime.gpuExecutor')}</dt><dd>{t(gpu.mode === 'off' ? 'runtime.gpuDisabled' : gpu.driver.available ? 'runtime.gpuAccessible' : 'runtime.gpuUnavailable')}</dd></div>
+      <div><dt>PyTorch CUDA</dt><dd>{t(frameworkStatus)}{framework.torch_version && ` · ${framework.torch_version}`}</dd></div>
+      {framework.device_name && <div><dt>{t('runtime.gpuDevice')}</dt><dd>{framework.device_name}</dd></div>}
+      {framework.python && <div><dt>Python</dt><dd>{framework.python}</dd></div>}
+    </dl>
+    {(gpu.driver.error || framework.error) && <p>{[gpu.driver.error, framework.error].filter(Boolean).join('\n')}</p>}
+  </details>
 }
 
 export function ProjectRuntime({ value, batch, runtimes, busy, onSave, onRefresh }: {

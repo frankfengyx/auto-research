@@ -73,7 +73,7 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
         yield
         await engine.shutdown()
 
-    app = FastAPI(title="Auto Research", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="Auto Research", version="0.3.1", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
     app.state.store = store
     app.state.engine = engine
@@ -124,7 +124,7 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": "0.3.0"}
+        return {"ok": True, "version": "0.3.1"}
 
     @app.get("/api/status")
     async def status():
@@ -132,7 +132,7 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
             codex = await runtimes.catalog("codex")
         except Exception as exc:
             codex = {"available": False, "error": str(exc)}
-        return {"codex": codex, "version": "0.3.0", "limits": {"project_concurrency": 1,
+        return {"codex": codex, "version": "0.3.1", "limits": {"project_concurrency": 1,
                 "global_concurrency": 2, "max_run_seconds": None, "upload_mb": 20,
                 "external_background_jobs": False, "local_only": True}}
 

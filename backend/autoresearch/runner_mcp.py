@@ -27,10 +27,12 @@ async def launch(command: str, root: Path, writable: bool):
         if not writable:
             raise AcpError("Read-only executor requires the configured Landlock backend")
         return await start_terminal({"command": "/bin/sh", "args": ["-c", command]}, root)
-    from autoresearch.linux_sandbox import sandbox_command
+    from autoresearch.linux_sandbox import SAFE_ENV, sandbox_command
     args = sandbox_command(["/bin/sh", "-c", command], root, writable=writable)
-    environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
-                   "HOME": str(root), "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+    environment = {key: value for key, value in os.environ.items() if key in SAFE_ENV}
+    environment.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    environment.setdefault("LANG", "C.UTF-8")
+    environment.update(HOME=str(root), TMPDIR=str(root), PYTHONDONTWRITEBYTECODE="1")
     process = await asyncio.create_subprocess_exec(*args, cwd=str(root), env=environment,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT, start_new_session=True)
@@ -147,7 +149,7 @@ async def serve(root: Path, writable: bool = True) -> None:
             response = {"jsonrpc": "2.0", "id": message["id"]}
             if method == "initialize":
                 response["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                                      "serverInfo": {"name": "autoresearch-executor", "version": "0.3.0"}}
+                                      "serverInfo": {"name": "autoresearch-executor", "version": "0.3.1"}}
             elif method == "tools/list":
                 response["result"] = {"tools": tool_definitions(writable)}
             elif method == "tools/call":

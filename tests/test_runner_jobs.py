@@ -4,11 +4,11 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from autoresearch.acp_transport import sandbox_backend
 from autoresearch.execution_limits import effective_command_timeout
-from autoresearch.runner_mcp import Executor, tool_definitions
+from autoresearch.runner_mcp import Executor, launch, tool_definitions
 
 
 class ExplicitBudgetTests(unittest.TestCase):
@@ -29,6 +29,24 @@ class ExplicitBudgetTests(unittest.TestCase):
         self.assertEqual(execute["wait_seconds"]["maximum"], 30)
         self.assertNotIn("maximum", execute["timeout_seconds"])
         self.assertEqual({t["name"] for t in tool_definitions(True)}, {"execute", "job_status", "job_cancel"})
+
+
+class ExecutorEnvironmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gpu_library_and_device_settings_survive_executor_launch_but_credentials_do_not(self):
+        environment = {"AUTORESEARCH_EXECUTION_BACKEND": "landlock", "PATH": "/configured/bin:/usr/bin",
+                       "LD_LIBRARY_PATH": "/configured/cuda/lib64", "CUDA_VISIBLE_DEVICES": "GPU-visible",
+                       "NVIDIA_VISIBLE_DEVICES": "GPU-visible", "OPENAI_API_KEY": "fake-do-not-forward"}
+        with patch.dict(os.environ, environment), \
+             patch("autoresearch.linux_sandbox.sandbox_command", return_value=["sandbox", "command"]), \
+             patch("autoresearch.runner_mcp.asyncio.create_subprocess_exec", new_callable=AsyncMock) as create, \
+             patch("autoresearch.runner_mcp.Terminal"):
+            await launch("python3 check.py", Path("/project"), True)
+        env = create.call_args.kwargs["env"]
+        for key in ("PATH", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
+            self.assertEqual(env[key], environment[key])
+        self.assertEqual(env["HOME"], "/project")
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertTrue(create.call_args.kwargs["start_new_session"])
 
 
 class ManagedJobsTests(unittest.IsolatedAsyncioTestCase):

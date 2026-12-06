@@ -91,12 +91,11 @@ def infrastructure_failure(item: dict) -> bool:
     ))
 
 
-async def execution_preflight(server, cwd: Path, backend: str) -> None:
+async def execution_preflight(server, cwd: Path, backend: str) -> dict:
     """Exercise execution before spending model tokens; never downgrade policy."""
     if backend == "landlock":
         from .linux_sandbox import preflight
-        await preflight()
-        return
+        return await preflight()
     if backend != "native":
         raise _TransportError("Unknown AUTORESEARCH_EXECUTION_BACKEND; execution is blocked")
     reply = await server.request("command/exec", {
@@ -107,6 +106,7 @@ async def execution_preflight(server, cwd: Path, backend: str) -> None:
     if reply.get("exitCode") != 0 or "autoresearch-execution-ok" not in reply.get("stdout", ""):
         raise _TransportError("Codex execution sandbox is unavailable on this host. "
                               "No model task was started; configure a supported execution backend.")
+    return {"backend": "native", "ready": True}
 
 
 class _AppServer:
@@ -370,7 +370,7 @@ class CodexRunner:
                     result["execution_backend"] = backend
                     if ready and (sys.platform.startswith("linux") or backend != "native"):
                         try:
-                            await execution_preflight(server, Path(directory), backend)
+                            result["execution"] = await execution_preflight(server, Path(directory), backend)
                             result["readiness_scope"] = "local_cli_login_and_execution_probe"
                         except Exception as exc:
                             result.update(ready=False, error=str(exc))
@@ -460,8 +460,10 @@ class CodexRunner:
             if allow_web is not None:
                 overrides["web_search"] = "live" if allow_web else "disabled"
             backend = os.environ.get("AUTORESEARCH_EXECUTION_BACKEND", "native")
+            execution = None
             if backend == "landlock":
-                await execution_preflight(server, cwd, backend)
+                from .linux_sandbox import SAFE_ENV
+                execution = await execution_preflight(server, cwd, backend)
                 overrides["features"] = {"shell_tool": False, "unified_exec": False}
                 executor = Path(__file__).with_name("runner_mcp.py")
                 overrides["mcp_servers"] = {"autoresearch": {
@@ -475,7 +477,8 @@ class CodexRunner:
                     "env": {key: value for key, value in os.environ.items()
                             if key in {"AUTORESEARCH_EXECUTION_BACKEND", "AUTORESEARCH_SANDBOX_UID",
                                        "AUTORESEARCH_SANDBOX_GID", "AUTORESEARCH_SANDBOX_READ_ROOTS",
-                                       "AUTORESEARCH_COMMAND_TIMEOUT_SECONDS"}},
+                                       "AUTORESEARCH_COMMAND_TIMEOUT_SECONDS", "AUTORESEARCH_SANDBOX_GPU",
+                                       "AUTORESEARCH_SANDBOX_IDENTITY_DIR"} | SAFE_ENV},
                     # Each RPC yields within 30s; this is not the job lifetime.
                     "tool_timeout_sec": 65,
                 }}
@@ -496,12 +499,18 @@ class CodexRunner:
                 instructions += (
                     " This host cannot run Codex native shell. Use autoresearch MCP execute for local "
                     "file reads, writes and commands. It provides a non-root Landlock execution boundary, "
-                    "project writes and configured read roots. Command networking and GPU device access "
-                    "are unavailable; native web search is separate and may remain available. Installed "
+                    "project writes and configured read roots. Command networking is unavailable; "
+                    "native web search is separate and may remain available. Installed "
                     "tools within those read roots are usable. execute can return a running job_id: use "
                     "job_status to follow it and job_cancel to stop it. Jobs are owned by this runner "
                     "and are cleaned up when it exits; finish or checkpoint them before ending the turn."
                 )
+                if execution and execution.get("gpu_details"):
+                    instructions += (" GPU capability measured in this executor: "
+                        + json.dumps(execution["gpu_details"], ensure_ascii=False)
+                        + ". These are separate checks of hardware visibility, CUDA driver access, and "
+                          "the tested Python framework. Use available GPU resources when useful; "
+                          "a missing framework does not mean the server lacks a GPU.")
             params = {"cwd": str(cwd), "approvalPolicy": "never",
                       "sandbox": "workspace-write" if writable else "read-only",
                       "developerInstructions": instructions, "config": overrides}
@@ -553,6 +562,7 @@ class CodexRunner:
                 "web_search": overrides.get("web_search", "native configuration"),
                 "session_continuity": result.session_continuity,
                 "execution_backend": backend,
+                "execution": execution,
                 # Global AGENTS.md can still be loaded by Codex; do not claim
                 # complete prompt isolation, or expose personal absolute paths.
                 "inherited_instruction_sources": len(started.get("instructionSources", [])),

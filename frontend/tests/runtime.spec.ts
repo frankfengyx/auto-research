@@ -138,3 +138,39 @@ test('catalog loading and rechecking never report an unconfirmed missing install
   finishRefresh()
   await expect(status).toContainText('Codex · Ready')
 })
+
+
+test('GPU diagnostics separate device visibility, executor access and Python dependencies', async ({ page }) => {
+  await fixture(page)
+  let computeOk = false
+  await page.route('**/api/runtimes*', async route => {
+    await route.fulfill({ json: { runtimes: [{ ...catalog[0], ready: true, execution: {
+      backend: 'landlock', ready: true, gpu: true, gpu_details: {
+        mode: 'auto', physical_present: true, devices: ['/dev/nvidia4'],
+        driver: { available: true, device_count: 1 },
+        framework: computeOk
+          ? { python: '/usr/local/bin/python3', status: 'available', cuda_available: true, compute_ok: true, torch_version: '2.8.0+cu129', device_name: 'NVIDIA RTX 2000 Ada Generation' }
+          : { python: '/usr/local/bin/python3', status: 'not_installed', cuda_available: false, compute_ok: false, error: "No module named 'torch'" },
+      },
+    } }] } })
+  })
+  await page.goto('/')
+  await page.getByLabel('切换研究项目').selectOption('runtime-project')
+  await page.getByRole('button', { name: '下一轮配置', exact: true }).click()
+  const resources = page.locator('.runtime-resources')
+  await resources.locator('summary').click()
+  await expect(resources).toContainText('已检测到 NVIDIA 设备')
+  await expect(resources).toContainText('GPU 可访问')
+  await expect(resources).toContainText('此 Python 未安装 PyTorch')
+  await expect(page.locator('.connection-status')).toContainText('Codex · 已就绪')
+  computeOk = true
+  await page.getByRole('button', { name: '重新检查', exact: true }).click()
+  await expect(resources).toContainText('GPU 计算已验证')
+  await expect(resources).toContainText('NVIDIA RTX 2000 Ada Generation')
+  await page.getByRole('button', { name: 'Switch to English' }).click()
+  await page.getByRole('button', { name: 'Next round', exact: true }).click()
+  await resources.locator('summary').click()
+  await expect(resources).toContainText('GPU computation verified')
+  await expect(resources).toContainText('Server GPU')
+  await page.screenshot({ path: '../test-results/gpu-resources.png' })
+})

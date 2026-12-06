@@ -1,7 +1,15 @@
 export type AgentId = 'codex' | 'qwen' | 'kimi' | 'workbuddy'
 export interface RuntimeConfig { agent: AgentId; model: string | null; provider: string | null; effort: string | null }
 export interface RuntimeModel { id: string; name: string; provider: string | null; efforts: string[]; default_effort?: string | null }
-export interface RuntimeInfo { id: AgentId; name: string; installed: boolean; ready: boolean; version?: string | null; error?: string | null; default_model?: string | null; default_provider?: string | null; default_effort?: string | null; models: RuntimeModel[]; capabilities: Record<string, unknown> }
+export interface ExecutionInfo {
+  backend?: string; ready?: boolean; gpu?: boolean;
+  gpu_details?: {
+    mode: 'auto' | 'off'; physical_present: boolean; devices: string[];
+    driver: { available: boolean; device_count: number; error?: string };
+    framework: { python?: string; status?: string; torch_version?: string; cuda_version?: string; cuda_available: boolean; compute_ok: boolean; device_name?: string; error?: string };
+  }
+}
+export interface RuntimeInfo { execution?: ExecutionInfo; id: AgentId; name: string; installed: boolean; ready: boolean; version?: string | null; error?: string | null; default_model?: string | null; default_provider?: string | null; default_effort?: string | null; models: RuntimeModel[]; capabilities: Record<string, unknown> }
 export interface Project { id: string; language?: 'zh' | 'en'; name: string; goal?: string; status: string; current_stage?: string; mode?: string; is_demo?: boolean; created_at?: string; runtime?: RuntimeConfig; batch_runtime?: RuntimeConfig | null; [key: string]: unknown }
 export interface Message { id: string; role: string; content: string; created_at?: string; agent_role?: string; [key: string]: unknown }
 export interface Artifact { id: string; title?: string; name?: string; filename?: string; kind?: string; mime_type?: string; stage?: string; version?: number; created_at?: string; validation_status?: string; [key: string]: unknown }

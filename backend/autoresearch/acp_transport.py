@@ -194,6 +194,9 @@ async def start_terminal(params: dict, root: Path) -> Terminal:
         raise AcpError("blocked: invalid terminal command")
     env = {key: value for key, value in _subprocess_environment().items()
            if key in {"PATH", "HOME", "LANG", "LC_ALL", "SHELL", "SYSTEMROOT", "VIRTUAL_ENV"}}
+    if sandbox_backend() == "landlock":
+        from .linux_sandbox import SAFE_ENV
+        env.update({key: value for key, value in os.environ.items() if key in SAFE_ENV})
     # Credentials are not propagated to experimental shell programs.
     env.update(TMPDIR=str(root), TMP=str(root), TEMP=str(root), PYTHONDONTWRITEBYTECODE="1")
     operational_env = {"LANG", "LC_ALL", "TERM", "PYTHONPATH", "PYTHONUNBUFFERED", "OMP_NUM_THREADS",

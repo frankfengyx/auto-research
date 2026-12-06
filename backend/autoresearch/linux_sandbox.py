@@ -8,7 +8,8 @@ new session and kill its process group on completion/cancellation.
 
 Only system runtime roots and the project are readable. Extra runtime/dataset
 roots are an administrator decision, via AUTORESEARCH_SANDBOX_READ_ROOTS (colon
-separated). No GPU devices are exposed. This is not a CPU/memory quota manager.
+separated). Visible NVIDIA compute devices are available in GPU auto mode;
+AUTORESEARCH_SANDBOX_GPU=off disables them. This is not a resource quota manager.
 """
 from __future__ import annotations
 
@@ -22,10 +23,18 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+import shutil
 import signal
 import stat
 import sys
 import tempfile
+
+if __package__:
+    from .gpu_identity import gpu_identity, IdentityError
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from gpu_identity import gpu_identity, IdentityError
 
 
 class SandboxError(RuntimeError):
@@ -38,7 +47,18 @@ DEFAULT_READ_ROOTS = ("/usr", "/bin", "/lib", "/lib64")
 READ_FILES = ("/etc/ld.so.cache", "/etc/localtime", "/etc/nsswitch.conf", "/etc/passwd",
               "/dev/urandom", "/dev/random")
 SAFE_ENV = {"PATH", "LANG", "LC_ALL", "TERM", "PYTHONUNBUFFERED", "OMP_NUM_THREADS",
-            "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}
+            "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE",
+            "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES", "LD_LIBRARY_PATH"}
+
+
+def _gpu_devices() -> list[str]:
+    """Only compute nodes already exposed by the host/container device policy."""
+    result = []
+    for path in Path('/dev').glob('nvidia*'):
+        if re.fullmatch(r'nvidia(?:\d+|ctl|-uvm)', path.name):
+            if not path.is_symlink() and stat.S_ISCHR(path.stat().st_mode):
+                result.append(str(path))
+    return sorted(result)
 # Landlock ABI 3 does not cover chmod/chown/utime/xattr. Deny these globally,
 # including inside the workspace, instead of relying on mode bits outside it.
 DENIED_SYSCALLS = (
@@ -93,7 +113,7 @@ def kernel_info() -> dict:
     return {"backend": "landlock", "landlock_abi": abi, "seccomp_library": library}
 
 
-def _configuration(root: Path, writable: bool) -> dict:
+def _configuration(root: Path, writable: bool, identity_root: Path | None = None) -> dict:
     if os.environ.get("AUTORESEARCH_EXECUTION_BACKEND") != "landlock":
         raise SandboxError("Landlock executor requires explicit AUTORESEARCH_EXECUTION_BACKEND=landlock")
     if not sys.platform.startswith("linux"):
@@ -126,10 +146,20 @@ def _configuration(root: Path, writable: bool) -> dict:
             raise SandboxError("Granting the entire filesystem as a read root is forbidden")
         if resolved not in roots:
             roots.append(resolved)
-    return {"root": str(root), "writable": bool(writable), "uid": uid, "gid": gid, "read_roots": roots}
+    gpu_mode = os.environ.get("AUTORESEARCH_SANDBOX_GPU", "auto")
+    if gpu_mode not in {"auto", "off"}:
+        raise SandboxError("AUTORESEARCH_SANDBOX_GPU must be auto or off")
+    devices = _gpu_devices() if gpu_mode == "auto" else []
+    if devices:
+        try:
+            uid, gid = gpu_identity(identity_root or root)
+        except IdentityError as exc:
+            raise SandboxError(str(exc)) from exc
+    return {"root": str(root), "writable": bool(writable), "uid": uid, "gid": gid, "read_roots": roots,
+            "gpu_mode": gpu_mode, "gpu_devices": devices}
 
 
-def sandbox_command(argv: list[str], root: Path, writable: bool = True) -> list[str]:
+def sandbox_command(argv: list[str], root: Path, writable: bool = True, *, _identity_root: Path | None = None) -> list[str]:
     """Freeze administrator settings in argv, not in an agent-controlled env.
 
     The caller must use close_fds=True, start_new_session=True, and bounded
@@ -137,7 +167,7 @@ def sandbox_command(argv: list[str], root: Path, writable: bool = True) -> list[
     """
     if not argv or not all(isinstance(arg, str) and "\0" not in arg for arg in argv):
         raise SandboxError("Sandbox command must be a nonempty argv list")
-    settings = _configuration(Path(root), writable)
+    settings = _configuration(Path(root), writable, _identity_root)
     return [sys.executable, "-I", str(Path(__file__).resolve()), "--settings", json.dumps(settings), "--", *argv]
 
 
@@ -183,12 +213,27 @@ def _restrict_files(libc, settings: dict, abi: int) -> None:
         grants = [(path, READ) for path in settings["read_roots"]]
         grants.extend((path, 1 << 2) for path in READ_FILES if Path(path).exists())
         grants.append(("/dev/null", (1 << 1) | (1 << 2)))
+        if settings.get("gpu_devices"):
+            grants.extend((path, (1 << 1) | (1 << 2) | ((1 << 15) if abi >= 5 else 0))
+                          for path in settings["gpu_devices"])
+            # CUDA/NVML inspect driver, topology and their own mappings. Do not
+            # expose /proc as a whole (other processes may contain credentials).
+            grants.extend((path, READ) for path in (
+                "/proc/driver/nvidia", "/proc/cpuinfo", "/proc/meminfo",
+                "/proc/stat", "/proc/sys/kernel/osrelease", "/proc/sys/vm/mmap_min_addr",
+                "/sys/devices", "/sys/module/nvidia",
+                "/sys/bus/pci", "/usr/local/cuda/compat") if Path(path).exists())
+            # CUDA names newly-created threads via /proc/self/task/<tid>/comm.
+            # Landlock cannot express descendant PID/TID wildcards. Unix procfs
+            # permissions isolate these writes using a distinct project UID.
+            # No create/delete/metadata privileges are granted here.
+            grants.append(("/proc", (1 << 1) | (1 << 2) | (1 << 14)))
         grants.append((settings["root"], READ | (WRITE if settings["writable"] else 0)))
         for path, access in grants:
             fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
             try:
                 if not stat.S_ISDIR(os.fstat(fd).st_mode):
-                    access &= (1 << 0) | (1 << 1) | (1 << 2) | (1 << 14)
+                    access &= (1 << 0) | (1 << 1) | (1 << 2) | (1 << 14) | (1 << 15)
                 rule = PathBeneath(access, fd)
                 _check(libc.syscall(445, ruleset, 1, ctypes.byref(rule), 0), "Landlock add path rule")
             finally:
@@ -198,7 +243,32 @@ def _restrict_files(libc, settings: dict, abi: int) -> None:
         os.close(ruleset)
 
 
-def _restrict_syscalls(library: str) -> None:
+def _restrict_gpu_ioctls(libc, ioctl_number: int) -> None:
+    """Stack a narrow ioctl filter; works on Landlock ABI 3/4 as well as 5+.
+
+    NVIDIA RM uses ioctl type 'F'; UVM uses small integer commands plus its
+    INITIALIZE/DEINITIALIZE requests. File flags and terminal ioctls stay denied.
+    Device opens remain confined by Landlock and the container device cgroup.
+    """
+    class Filter(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                    ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
+    class Program(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Filter))]
+    # seccomp_data.nr offset 0; args[1] low word offset 24 (supported LE hosts).
+    allow, deny = 0x7fff0000, 0x50000 | errno.EPERM
+    rows = [(0x20,0,0,0), (0x15,1,0,ioctl_number), (0x06,0,0,allow),
+            (0x20,0,0,24), (0x15,8,0,0x5451),
+            (0x15,7,0,0x30000001), (0x15,6,0,0x30000002),
+            (0x25,2,0,0xff), (0x25,4,0,0), (0x06,0,0,deny),
+            (0x54,0,0,0xff00), (0x15,1,0,0x4600),
+            (0x06,0,0,deny), (0x06,0,0,allow)]
+    filters = (Filter * len(rows))(*(Filter(*row) for row in rows))
+    program = Program(len(rows), filters)
+    _check(libc.prctl(22, 2, ctypes.byref(program), 0, 0), "GPU ioctl seccomp filter")
+
+
+def _restrict_syscalls(library: str, gpu: bool = False) -> None:
     lib = ctypes.CDLL(library, use_errno=True)
     lib.seccomp_init.argtypes = [ctypes.c_uint32]
     lib.seccomp_init.restype = ctypes.c_void_p
@@ -225,7 +295,20 @@ def _restrict_syscalls(library: str) -> None:
             raise SandboxError(f"seccomp rule {name}: {os.strerror(-result)}")
     try:
         for name in DENIED_SYSCALLS:
+            if gpu and name in {"socket", "bind", "listen", "accept", "accept4", "getsockopt",
+                                "setsockopt", "sendmsg", "recvmsg", "shutdown"}:
+                continue
             rule(name)
+        if gpu:
+            # CUDA 12.9 uses a local SEQPACKET listener for its IPC handles.
+            # No IP sockets or UNIX stream/datagram clients are enabled, and
+            # connect remains denied. This does not enable command networking.
+            rule("socket", comparison=Comparison(0, 1, 1, 0))  # != AF_UNIX
+            rule("socket", comparison=Comparison(1, 7, 0xf, 1))  # STREAM
+            rule("socket", comparison=Comparison(1, 7, 0xf, 2))  # DGRAM
+            rule("socket", comparison=Comparison(1, 7, 0xf, 3))  # RAW
+            rule("socket", comparison=Comparison(1, 7, 0xf, 4))  # RDM
+            # AF_UNIX only implements STREAM, DGRAM and SEQPACKET on Linux.
         # libc falls back to clone after ENOSYS; clone3's pointer arguments
         # cannot be inspected by classic seccomp. Namespace-bearing clone is
         # denied while normal fork/thread creation remains available.
@@ -238,7 +321,10 @@ def _restrict_syscalls(library: str) -> None:
         # CPython's fopen path sets FD_CLOEXEC using FIOCLEX. This only closes
         # the descriptor on a later exec; all device-control/FS flag ioctls
         # remain denied. Do not grant FIONCLEX (which clears close-on-exec).
-        rule("ioctl", comparison=Comparison(1, 1, 0x5451, 0))  # request != FIOCLEX
+        if gpu:
+            _restrict_gpu_ioctls(_libc(), lib.seccomp_syscall_resolve_name(b"ioctl"))
+        else:
+            rule("ioctl", comparison=Comparison(1, 1, 0x5451, 0))  # request != FIOCLEX
         result = lib.seccomp_load(context)
         if result < 0:
             raise SandboxError(f"seccomp_load: {os.strerror(-result)}")
@@ -267,7 +353,7 @@ def _execute(settings: dict, command: list[str]) -> None:
     for fd in open_fds:
         with contextlib.suppress(OSError):
             os.close(fd)
-    _restrict_syscalls(seccomp_path)
+    _restrict_syscalls(seccomp_path, bool(settings.get("gpu_devices")))
     env = {key: value for key, value in os.environ.items() if key in SAFE_ENV}
     env.update(TMPDIR=str(root), TMP=str(root), TEMP=str(root), PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -306,12 +392,12 @@ sys.exit(0 if all(checks.values()) else 3)
 '''
 
 
-async def _run_probe(command: list[str]) -> dict:
+async def _run_probe(command: list[str], timeout: float = 8) -> dict:
     process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         close_fds=True, start_new_session=True)
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), 8)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
         if process.returncode != 0:
             raise SandboxError("Landlock boundary probe failed: " + stderr.decode(errors="replace")[:800]
                                + stdout.decode(errors="replace")[:800])
@@ -326,12 +412,46 @@ async def _run_probe(command: list[str]) -> dict:
             await asyncio.wait_for(process.wait(), 2)
 
 
+_GPU_PROBE = r'''
+import ctypes, json, sys
+driver = {"available": False, "device_count": 0}
+try:
+    cuda = ctypes.CDLL("libcuda.so.1")
+    code = cuda.cuInit(0)
+    if code: raise RuntimeError("cuInit returned " + str(code))
+    count = ctypes.c_int()
+    code = cuda.cuDeviceGetCount(ctypes.byref(count))
+    if code: raise RuntimeError("cuDeviceGetCount returned " + str(code))
+    driver.update(available=count.value > 0, device_count=count.value)
+except Exception as exc:
+    driver["error"] = str(exc)
+framework = {"python": sys.executable, "cuda_available": False, "compute_ok": False, "status": "unavailable"}
+try:
+    import torch
+    framework.update(torch_version=torch.__version__, cuda_version=torch.version.cuda,
+                     cuda_available=torch.cuda.is_available())
+    if framework["cuda_available"]:
+        value = torch.arange(256, dtype=torch.float32, device="cuda").sum().item()
+        torch.cuda.synchronize()
+        framework.update(compute_ok=value == 32640.0, device_name=torch.cuda.get_device_name(0),
+                         result=value, status="available" if value == 32640.0 else "unavailable")
+    else: framework["error"] = "PyTorch CUDA is unavailable in this Python environment"
+except ModuleNotFoundError as exc:
+    framework.update(status="not_installed", error=str(exc))
+except Exception as exc:
+    framework["error"] = str(exc)
+print(json.dumps({"driver": driver, "framework": framework}))
+'''
+
+
 async def preflight() -> dict:
     """Real boundary checks; never infer readiness from kernel ABI alone."""
     info = kernel_info()
     with tempfile.TemporaryDirectory(prefix="autoresearch-landlock-", dir="/tmp") as directory:
         base = Path(directory)
-        settings = _configuration(base, True)
+        # Stable identity for disposable probes; no per-probe registry growth.
+        probe_identity = Path(__file__).resolve().parent
+        settings = _configuration(base, True, probe_identity)
         # Only disposable fixtures are made traversable/writable. Outside is
         # deliberately accessible to the execution UID: denial must come from
         # Landlock/seccomp, not Unix directory permissions.
@@ -355,12 +475,26 @@ async def preflight() -> dict:
         checks = {}
         for writable, label in ((True, "worker"), (False, "readonly")):
             command = sandbox_command([python, "-I", "-c", _PROBE, str(work), str(outside),
-                                       "0" if writable else "1"], work, writable)
+                                       "0" if writable else "1"], work, writable, _identity_root=probe_identity)
             checks[label] = await _run_probe(command)
         if (outside / "new.txt").exists() or (outside / "secret.txt").read_text() != "outside":
             raise SandboxError("Landlock probe modified its outside fixture")
+        devices = _gpu_devices()
+        gpu_details = {"mode": settings["gpu_mode"],
+                       "physical_present": any(re.fullmatch(r"/dev/nvidia\d+", p) for p in devices),
+                       "devices": settings["gpu_devices"],
+                       "driver": {"available": False, "device_count": 0},
+                       "framework": {"status": "not_checked", "cuda_available": False, "compute_ok": False}}
+        if settings["gpu_devices"]:
+            gpu_python = shutil.which("python3") or python
+            try:
+                gpu_details.update(await _run_probe(sandbox_command(
+                    [gpu_python, "-I", "-c", _GPU_PROBE], work, _identity_root=probe_identity), timeout=30))
+            except (SandboxError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                gpu_details["driver"]["error"] = str(exc) or "GPU capability probe timed out"
         return {**info, "ready": True, "uid": settings["uid"], "gid": settings["gid"],
-                "checks": checks, "gpu": False, "network": False}
+                "checks": checks, "gpu": gpu_details["driver"]["available"],
+                "gpu_details": gpu_details, "network": False}
 
 
 def main() -> int:

@@ -338,7 +338,7 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_managed_execution_keeps_native_readonly_policy(self):
         with patch.dict(os.environ, {"AUTORESEARCH_EXECUTION_BACKEND": "landlock"}), \
-             patch("autoresearch.runner.execution_preflight", new_callable=AsyncMock) as probe:
+             patch("autoresearch.runner.execution_preflight", new_callable=AsyncMock, return_value={}) as probe:
             result = await self.runner().run(self.root, "x", self.event, self.cancel, role="worker")
         self.assertIsNone(result.error)
         probe.assert_awaited_once()
@@ -352,6 +352,40 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["enabled_tools"], ["execute", "job_status", "job_cancel"])
         self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["args"][-1], "write")
         self.assertEqual(requests["turn/start"]["sandboxPolicy"]["type"], "readOnly")
+
+    async def test_gpu_capability_reaches_agent_and_activity_without_exposing_credentials(self):
+        execution = {"ready": True, "gpu": True, "gpu_details": {
+            "mode": "auto", "physical_present": True, "devices": ["/dev/nvidia4"],
+            "driver": {"available": True, "device_count": 1},
+            "framework": {"python": "/usr/local/bin/python3", "status": "available",
+                          "cuda_available": True, "compute_ok": True}}}
+        environment = {"AUTORESEARCH_EXECUTION_BACKEND": "landlock",
+                       "AUTORESEARCH_SANDBOX_GPU": "auto", "CUDA_VISIBLE_DEVICES": "0",
+                       "LD_LIBRARY_PATH": "/usr/local/nvidia/lib64",
+                       "OPENAI_API_KEY": "fake-do-not-forward"}
+        with patch.dict(os.environ, environment), patch("autoresearch.runner.execution_preflight",
+                new_callable=AsyncMock, return_value=execution):
+            result = await self.runner().run(self.root, "Use GPU", self.event, self.cancel)
+        self.assertIsNone(result.error)
+        thread = next(m["params"] for m in self.requests() if m.get("method") == "thread/start")
+        self.assertIn(json.dumps(execution["gpu_details"]), thread["developerInstructions"])
+        self.assertNotIn("GPU device access are unavailable", thread["developerInstructions"])
+        child_env = thread["config"]["mcp_servers"]["autoresearch"]["env"]
+        self.assertEqual(child_env["CUDA_VISIBLE_DEVICES"], "0")
+        self.assertEqual(child_env["LD_LIBRARY_PATH"], environment["LD_LIBRARY_PATH"])
+        self.assertEqual(child_env["AUTORESEARCH_SANDBOX_GPU"], "auto")
+        self.assertNotIn("OPENAI_API_KEY", child_env)
+        self.assertEqual(next(e["payload"]["execution"] for e in self.events if e["type"] == "started"), execution)
+
+    async def test_missing_gpu_framework_preserves_cpu_readiness(self):
+        execution = {"ready": True, "gpu": True, "gpu_details": {
+            "physical_present": True, "driver": {"available": True, "device_count": 1},
+            "framework": {"status": "not_installed", "cuda_available": False, "compute_ok": False}}}
+        with patch.dict(os.environ, {"AUTORESEARCH_EXECUTION_BACKEND": "landlock"}), \
+             patch("autoresearch.runner.execution_preflight", new_callable=AsyncMock, return_value=execution):
+            status = await self.runner().status()
+        self.assertTrue(status["ready"])
+        self.assertEqual(status["execution"], execution)
 
     async def test_failed_execution_probe_is_not_ready(self):
         with patch.dict(os.environ, {"AUTORESEARCH_EXECUTION_BACKEND": "landlock"}), \
