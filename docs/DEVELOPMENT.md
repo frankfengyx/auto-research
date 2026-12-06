@@ -57,9 +57,9 @@ To opt into a real Codex call against a running service: `.venv/bin/python tests
 
 ## Execution and packaging
 
-Native session configuration and tool capabilities vary by runtime. The application retains supported native tools and skills; controlled command execution is used where required by the platform. Missing required sandbox support blocks execution rather than silently granting unrestricted access. The runtime's model-service connection is separate from the local command sandbox. See [RUNTIMES.md](RUNTIMES.md) for exact capabilities, long-command handling and operating-system requirements.
+Native session configuration and tool capabilities vary by runtime. The application retains supported native tools and skills; delegated commands normally use ordinary OS permissions. Explicit managed compatibility execution is available when native execution cannot start; legacy restrictive backends remain opt-in. See [RUNTIMES.md](RUNTIMES.md) for exact capabilities, long-command handling and operating-system requirements.
 
-The service is single-user and listens on localhost. For remote use, forward its port over SSH. Closing a browser does not stop research, but service shutdown interrupts owned work. Files and conversation survive; continuing requires checking actual process state, not assuming a training job survived.
+The service is single-user and listens on localhost. For remote use, forward its port over SSH. Closing a browser does not stop research, service shutdown closes native transports but durable managed jobs can keep running while the host remains alive. Files and conversation survive; continuing requires checking actual process state, not assuming a training job survived.
 
 ```bash
 python3 scripts/package.py --list

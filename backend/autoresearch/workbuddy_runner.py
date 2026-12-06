@@ -37,17 +37,9 @@ class WorkBuddyRunner(AcpRunner):
         return resolved
 
     def cli_command(self, cwd: Path, role: str, allow_web: bool) -> list[str]:
-        # Keep native tool discovery, skills, memory, hooks and session storage.
-        # Never opt into bypassPermissions; ACP enforces delegated execution.
-        return [self.binary, "--acp", "--acp-transport", "stdio",
-                "--permission-mode", "default"]
-
-    def child_environment(self) -> dict[str, str]:
-        environment = super().child_environment()
-        for key in ("CODEBUDDY_IS_SANDBOX", "CODEBUDDY_PERMISSION_MODE",
-                    "CODEBUDDY_SUBAGENT_PERMISSION_MODE"):
-            environment.pop(key, None)
-        return environment
+        # Keep native tool discovery, skills, permission preferences, memory,
+        # hooks and session storage; explicit overrides use configure_session.
+        return [self.binary, "--acp", "--acp-transport", "stdio"]
 
     def capabilities(self) -> dict:
         return {**super().capabilities(), "web": True,

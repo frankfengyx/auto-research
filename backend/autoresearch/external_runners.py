@@ -17,22 +17,9 @@ import tomllib
 from .acp_transport import AcpClient, AcpError, AcpRunner
 
 
-# Qwen does not delegate its native shell to the ACP client. Replace only that
-# shell with the project-confined MCP executor; retain native planning, skills,
-# memory, subagents and configured connectors.
+# Qwen does not delegate its native shell to the ACP client. Only replace it
+# when the operator selected the compatibility executor for this host.
 QWEN_DISABLED = ["exec", "run_shell_command"]
-
-
-class QwenClient(AcpClient):
-    def permission(self, params: dict) -> bool:
-        call = params.get("toolCall") or {}
-        # These exact names refer to our sandboxed, platform-owned executor.
-        names = [call.get("title"), call.get("toolName"), (call.get("_meta") or {}).get("toolName")]
-        allowed = {name for tool in ("execute", "job_status", "job_cancel") for name in
-                   (f"autoresearch__{tool}", f"mcp__autoresearch__{tool}", f"{tool} (autoresearch)")}
-        if any(n in allowed for n in names):
-            return True
-        return super().permission(params)
 
 
 class QwenRunner(AcpRunner):
@@ -40,7 +27,6 @@ class QwenRunner(AcpRunner):
     label = "Qwen Code"
     binary_name = "qwen"
     terminal_delegation = False
-    client_class = QwenClient
 
     def catalog(self, session: dict) -> dict:
         result = super().catalog(session)
@@ -58,23 +44,37 @@ class QwenRunner(AcpRunner):
         return result
 
     def capabilities(self) -> dict:
-        return {**super().capabilities(), "web": True,
-                "shell_transport": "platform-owned MCP managed jobs",
+        managed = os.environ.get("AUTORESEARCH_EXECUTION_BACKEND") in {"managed", "landlock"}
+        capabilities = super().capabilities()
+        return {**capabilities, "web": True,
+                "shell_network": capabilities["shell_network"] if managed else "native configuration",
+                "filesystem_boundary": capabilities["filesystem_boundary"] if managed else "native configuration",
+                "shell_transport": ("platform-owned MCP managed jobs" if
+                    os.environ.get("AUTORESEARCH_EXECUTION_BACKEND") in {"managed", "landlock"} else "native Qwen shell"),
                 "structured_output": False, "customizations": "native configuration"}
 
     @asynccontextmanager
     async def launch(self, cwd: Path, role: str, allow_web: bool):
-        disabled = [*QWEN_DISABLED]
+        managed = os.environ.get("AUTORESEARCH_EXECUTION_BACKEND") in {"managed", "landlock"}
+        disabled = [*QWEN_DISABLED] if managed else []
         if not allow_web:
             disabled.extend(["web_search", "web_fetch"])
-        command = [self.binary, "--acp", "--approval-mode", "default",
-                   "--exclude-tools", ",".join(disabled)]
+        command = [self.binary, "--acp"]
+        if disabled:
+            command.extend(["--exclude-tools", ",".join(disabled)])
         env = self.child_environment()
         env["AUTORESEARCH_ALLOW_WEB"] = "1" if allow_web else "0"
+        if not managed:
+            yield command, env, []
+            return
         executor = Path(__file__).with_name("runner_mcp.py")
         mcp_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1])}
-        for key in ("AUTORESEARCH_EXECUTION_BACKEND", "AUTORESEARCH_SANDBOX_READ_ROOTS",
-                    "AUTORESEARCH_COMMAND_TIMEOUT_SECONDS"):
+        from .linux_sandbox import SAFE_ENV
+        from .managed_executor import RUNTIME_ENV
+        for key in {"AUTORESEARCH_EXECUTION_BACKEND", "AUTORESEARCH_SANDBOX_READ_ROOTS",
+                    "AUTORESEARCH_SANDBOX_UID", "AUTORESEARCH_SANDBOX_GID",
+                    "AUTORESEARCH_SANDBOX_GPU", "AUTORESEARCH_SANDBOX_IDENTITY_DIR",
+                    "AUTORESEARCH_COMMAND_TIMEOUT_SECONDS", "AUTORESEARCH_JOB_STATE_DIR"} | SAFE_ENV | RUNTIME_ENV:
             if key in env:
                 mcp_env[key] = env[key]
         mcp = {"mcpServers": {"autoresearch": {"command": sys.executable,
@@ -83,19 +83,10 @@ class QwenRunner(AcpRunner):
         yield command, env, []
 
 
-class KimiClient(AcpClient):
-    def permission(self, params: dict) -> bool:
-        call = params.get("toolCall") or {}
-        if call.get("kind") == "fetch":
-            return self.env.get("AUTORESEARCH_ALLOW_WEB") == "1"
-        return super().permission(params)
-
-
 class KimiRunner(AcpRunner):
     agent_id = "kimi"
     label = "Kimi Code"
     binary_name = "kimi"
-    client_class = KimiClient
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

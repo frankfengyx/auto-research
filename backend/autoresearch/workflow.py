@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -11,6 +12,9 @@ from .store import Store, atomic_text, now, uid
 from .runtime import RuntimeManager, default_runtime
 from .activity import ActivityProjection
 from .workspace import WorkspaceService
+from .limits import optional_positive_int
+from .native_sessions import NativeSessionPool
+from .interactions import InteractionBroker
 
 
 class Engine:
@@ -18,10 +22,15 @@ class Engine:
         self.store = store
         self.runner = runner
         self.runtimes = runtimes or RuntimeManager(runner)
+        self.native_sessions = NativeSessionPool()
+        self.runtimes.session_pool = self.native_sessions
+        self.interactions = InteractionBroker(store)
         self.files = WorkspaceService(store)
         self.tasks: dict[str, asyncio.Task] = {}
         self.cancels: dict[str, asyncio.Event] = {}
-        self.slots = asyncio.Semaphore(2)
+        self.stop_tasks: dict[str, asyncio.Task] = {}
+        self.max_concurrent_runs = optional_positive_int("AUTORESEARCH_MAX_CONCURRENT_RUNS")
+        self.slots = asyncio.Semaphore(self.max_concurrent_runs) if self.max_concurrent_runs else None
         self.stopping = False
         self.activity = ActivityProjection(store)
 
@@ -30,7 +39,8 @@ class Engine:
 
     def active(self, pid: str) -> bool:
         task = self.tasks.get(pid)
-        return bool(task and not task.done())
+        stop = self.stop_tasks.get(pid)
+        return bool((task and not task.done()) or (stop and not stop.done()))
 
     def queued(self, pid: str) -> list[dict]:
         return [m for m in self.store.list("message", pid) if m.get("delivery_status") == "queued"]
@@ -58,16 +68,56 @@ class Engine:
                 self.store.checkpoint(pid)
         task.add_done_callback(finished)
 
-    def cancel(self, pid: str, status: str = "cancelled") -> None:
+    def _interrupt(self, pid: str, status: str) -> None:
+        self.interactions.cancel_project(pid, "interrupted" if status == "interrupted" else "cancelled")
         self.store.update(pid, pause_requested=True, stop_status=status)
         if pid in self.cancels:
             self.cancels[pid].set()
         task = self.tasks.get(pid)
         if task and not task.done() and not task.cancelling():
             task.cancel()
-        elif not self.active(pid):
+        elif not task or task.done():
             self.store.update(pid, status=status)
             self.store.checkpoint(pid)
+
+    async def cancel(self, pid: str, status: str = "cancelled") -> None:
+        """Explicit user stop waits for owned processes, even between turns."""
+        stop = self.stop_tasks.get(pid)
+        if stop is None or stop.done():
+            stop = asyncio.create_task(self._stop_project(pid, status))
+            self.stop_tasks[pid] = stop
+        # A disconnected HTTP client must not abandon an already requested stop.
+        await asyncio.shield(stop)
+
+    async def _stop_project(self, pid: str, status: str) -> None:
+        from .persistent_jobs import cancel_project_jobs
+
+        self._interrupt(pid, status)
+        task = self.tasks.get(pid)
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
+        root = self.store.project_dir(pid)
+        native, jobs = await asyncio.gather(self.native_sessions.close_project(root),
+                                          cancel_project_jobs(root), return_exceptions=True)
+        failures = []
+        if isinstance(native, BaseException):
+            failures.append(f"Native process stop failed: {native}")
+        if isinstance(jobs, BaseException):
+            failures.append(f"Managed job stop failed: {jobs}")
+        else:
+            for job in jobs:
+                if job.get("status") not in {"cancelled", "completed", "failed", "timed_out"}:
+                    failures.append(f"Job {job.get('job_id', 'unknown')} stop is not confirmed ({job.get('status', 'unknown')})")
+        if failures:
+            error = "; ".join(failures)
+            self.store.update(pid, status="failed", pause_requested=True, stop_error=error)
+            self.store.event(pid, "stop_failed", error)
+            self.store.checkpoint(pid)
+            raise RuntimeError(error)
+        self.store.update(pid, status=status, pause_requested=True, stop_error=None)
+        self.store.event(pid, "processes_stopped", self.text(pid,
+            "已停止该项目的 agent 与平台管理的实验进程。", "Stopped the project's agent and managed experiment processes."))
+        self.store.checkpoint(pid)
 
     def resume(self, pid: str) -> None:
         content = self.text(pid,
@@ -78,10 +128,15 @@ class Engine:
 
     async def shutdown(self) -> None:
         self.stopping = True
+        self.interactions.cancel_all()
         for pid in list(self.tasks):
-            if self.active(pid):
-                self.cancel(pid, "interrupted")
+            if self.tasks[pid] and not self.tasks[pid].done():
+                self._interrupt(pid, "interrupted")
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+        # Finish explicitly requested stops, but do not cancel durable jobs merely
+        # because the web service is restarting. Native transports cannot reattach.
+        await asyncio.gather(*self.stop_tasks.values(), return_exceptions=True)
+        await self.native_sessions.close_all()
 
     def context(self, pid: str, inputs: list[dict]) -> str:
         self.files.ensure(pid)
@@ -90,6 +145,7 @@ class Engine:
         project_view = {k: p.get(k) for k in ("id", "name", "goal", "mode", "language", "runtime", "max_minutes", "status", "sessions")}
         context = {"project": project_view, "references": self.store.list("reference", pid),
                    "artifacts": self.store.list("artifact", pid), "decisions": self.store.list("decision", pid),
+                   "interactions": self.store.list("interaction", pid),
                    "runs": [{k: v for k, v in r.items() if k not in {"result", "output_text"}} for r in self.store.list("run", pid)],
                    "messages": messages}
         atomic_text(self.store.safe_path(pid, ".autoresearch/context.json"), json.dumps(context, ensure_ascii=False, indent=2))
@@ -162,6 +218,8 @@ class Engine:
                     self.store.update(pid, batch_runtime=actual)
 
         async def on_event(event):
+            if event.get("type") == "interaction_request":
+                return await self.interactions.request(pid, run["id"], execution["agent"], event)
             # Preserve order and finish an in-flight disk write before cancellation.
             async with event_lock:
                 write = asyncio.create_task(asyncio.to_thread(persist_event, deepcopy(event)))
@@ -180,8 +238,9 @@ class Engine:
                     raise
 
         started = None
+        deadline = None
         try:
-            async with self.slots:
+            async with self.slots if self.slots is not None else nullcontext():
                 started = time.monotonic()
                 execution = await self.runtimes.resolve(requested)
                 runner = self.runtimes.create(execution)
@@ -191,7 +250,8 @@ class Engine:
                                   cancel_event=self.cancels[pid], role="researcher", output_schema=None,
                                   thread_id=previous_thread)
                 minutes = p.get("max_minutes")
-                result = await asyncio.wait_for(call, timeout=minutes * 60 if minutes else None)
+                async with asyncio.timeout(minutes * 60 if minutes else None) as deadline:
+                    result = await call
                 if self.cancels[pid].is_set():
                     raise asyncio.CancelledError()
             thread = result.thread_id or persisted_thread_id
@@ -222,7 +282,8 @@ class Engine:
                 self.store.update(m["id"], delivery_status="interrupted")
             raise
         except Exception as exc:
-            error = self.text(pid, "已达到用户设置的本次运行时限。", "The user-configured turn time limit was reached.") if isinstance(exc, TimeoutError) else str(exc)
+            budget_expired = isinstance(exc, TimeoutError) and deadline is not None and deadline.expired()
+            error = self.text(pid, "已达到用户设置的本次运行时限。", "The user-configured turn time limit was reached.") if budget_expired else str(exc) or type(exc).__name__
             self.store.update(run["id"], status="failed", finished_at=now(), error=error)
             for m in inputs:
                 self.store.update(m["id"], delivery_status="failed")

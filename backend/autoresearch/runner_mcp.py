@@ -1,7 +1,7 @@
-"""Project-confined MCP execution with owned, inspectable long-running jobs.
+"""Project execution with inspectable jobs that outlive agent turns.
 
-RPC waits are bounded; jobs have no implicit wall-clock timeout. They live only
-while this MCP process is alive and are cleaned up on disconnect/cancellation.
+RPC waits are bounded; commands have no implicit wall-clock timeout. A detached
+platform supervisor retains each job until completion or an explicit stop.
 """
 from __future__ import annotations
 
@@ -12,14 +12,13 @@ import os
 from pathlib import Path
 import signal
 import sys
-import uuid
-from dataclasses import dataclass
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from autoresearch.acp_transport import AcpError, Terminal, safe_error, start_terminal
 from autoresearch.execution_limits import effective_command_timeout
+from autoresearch.persistent_jobs import JobStore
 
 
 async def launch(command: str, root: Path, writable: bool):
@@ -39,54 +38,23 @@ async def launch(command: str, root: Path, writable: bool):
     return Terminal(process)
 
 
-@dataclass
-class Job:
-    terminal: Terminal
-    timeout: float | None
-    task: asyncio.Task | None = None
-    status: str = "running"
-
-    async def supervise(self):
-        try:
-            await asyncio.wait_for(self.terminal.process.wait(), self.timeout)
-            self.status = "completed" if self.terminal.process.returncode == 0 else "failed"
-        except asyncio.TimeoutError:
-            self.status = "timed_out"
-        finally:
-            # Reap owned descendants even if the shell leader has already exited.
-            await self.terminal.close()
-
-    async def snapshot(self, job_id: str, wait_seconds: float = 0) -> dict:
-        if self.task and not self.task.done() and wait_seconds:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.shield(self.task), wait_seconds)
-        if self.task and self.task.done() and not self.task.cancelled():
-            self.task.result()  # Do not hide cleanup failures.
-        return {"job_id": job_id, "status": self.status, "timeout_seconds": self.timeout,
-                **await self.terminal.output()}
-
-    async def cancel(self):
-        if self.status == "running":
-            self.status = "cancelled"
-        if self.task and not self.task.done():
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
-        await self.terminal.close()
-
-
 def tool_definitions(writable: bool) -> list[dict]:
     wait = {"type": "number", "minimum": 0, "maximum": 30,
             "description": "How long this RPC waits; the job continues after this wait."}
     return [
-        {"name": "execute", "annotations": {"readOnlyHint": not writable, "destructiveHint": writable, "openWorldHint": False},
-         "description": "Start a command in the assigned project. Returns job_id and current output. Long jobs continue; inspect with job_status, stop with job_cancel. No implicit duration cap. No shell network. Jobs are owned by this runner and do not survive its shutdown. " + ("Writes are limited to this project." if writable else "All writes are blocked."),
+        {"name": "execute", "annotations": {"readOnlyHint": not writable, "destructiveHint": writable, "openWorldHint": True},
+         "description": "Start a command in the assigned project. Returns job_id and current output. Jobs continue across agent turns and service restarts while this host remains running. Use job_list to recover earlier jobs, job_status to inspect, and job_cancel to stop. No implicit duration cap. " + ("Writes use the project's configured execution environment." if writable else "All writes are blocked."),
          "inputSchema": {"type": "object", "properties": {
              "command": {"type": "string"}, "wait_seconds": wait,
              "timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "description": "Optional explicit command deadline. Omit for no deadline unless an administrator set a cap."}},
              "required": ["command"], "additionalProperties": False}},
         {"name": "job_status", "annotations": {"readOnlyHint": True, "openWorldHint": False},
-         "description": "Inspect an owned command job, optionally waiting up to 30 seconds. Output is the latest bounded tail; preserve evidence in project files for long experiments.",
-         "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}, "wait_seconds": wait}, "required": ["job_id"], "additionalProperties": False}},
+         "description": "Inspect a command from any turn in this project, optionally waiting up to 30 seconds. Full logs are retained: omit output_offset for the latest tail, or use byte offsets to read earlier pages.",
+         "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}, "wait_seconds": wait,
+             "output_offset": {"type": "integer", "minimum": 0}}, "required": ["job_id"], "additionalProperties": False}},
+        {"name": "job_list", "annotations": {"readOnlyHint": True, "openWorldHint": False},
+         "description": "List this project's current and previous command jobs, including commands, status and job IDs. Inspect existing jobs before resubmitting work after reconnecting.",
+         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
         {"name": "job_cancel", "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
          "description": "Cancel one owned command job and clean up its process group.",
          "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"], "additionalProperties": False}},
@@ -96,38 +64,40 @@ def tool_definitions(writable: bool) -> list[dict]:
 class Executor:
     def __init__(self, root: Path, writable: bool = True):
         self.root, self.writable = root.resolve(), writable
-        self.jobs: dict[str, Job] = {}
+        self.store = JobStore(self.root)
 
     async def call(self, name: str, args: dict) -> dict:
-        if name not in {"execute", "job_status", "job_cancel"}:
+        if name not in {"execute", "job_status", "job_cancel", "job_list"}:
             raise AcpError("Unsupported executor tool")
-        allowed = {"command", "timeout_seconds", "wait_seconds"} if name == "execute" else {"job_id", "wait_seconds"} if name == "job_status" else {"job_id"}
+        allowed = {"execute": {"command", "timeout_seconds", "wait_seconds"},
+                   "job_status": {"job_id", "wait_seconds", "output_offset"},
+                   "job_cancel": {"job_id"}, "job_list": set()}[name]
         if set(args) - allowed:
             raise AcpError("Unsupported executor parameters")
         wait = float(args.get("wait_seconds", 1 if name == "execute" else 0))
         if not 0 <= wait <= 30:
             raise AcpError("wait_seconds must be between 0 and 30")
+        if name == "job_list":
+            return self.store.listing()
         if name == "execute":
             command = args.get("command")
             if not isinstance(command, str) or not command.strip():
                 raise AcpError("command must be a nonempty string")
             timeout = effective_command_timeout(args.get("timeout_seconds"))
-            terminal = await launch(command, self.root, self.writable)
-            job_id = "job_" + uuid.uuid4().hex[:16]
-            job = self.jobs[job_id] = Job(terminal, timeout)
-            job.task = asyncio.create_task(job.supervise())
+            job_id = await self.store.start(command, self.writable, timeout)
         else:
             job_id = args.get("job_id")
-            if job_id not in self.jobs:
-                raise AcpError("Unknown job_id; only jobs from this runner process can be inspected")
-            job = self.jobs[job_id]
             if name == "job_cancel":
-                await job.cancel()
-        return await job.snapshot(job_id, wait)
+                return await self.store.cancel(job_id)
+        offset = args.get("output_offset")
+        if offset is not None and (type(offset) is not int or offset < 0):
+            raise AcpError("output_offset must be a nonnegative integer")
+        return await self.store.snapshot(job_id, wait, offset)
 
     async def close(self):
-        for job in self.jobs.values():
-            await job.cancel()
+        # Ending a conversation turn is not a request to stop an experiment.
+        # Explicit user pause/cancel invokes cancel_project_jobs at engine level.
+        pass
 
 
 async def serve(root: Path, writable: bool = True) -> None:
@@ -149,14 +119,14 @@ async def serve(root: Path, writable: bool = True) -> None:
             response = {"jsonrpc": "2.0", "id": message["id"]}
             if method == "initialize":
                 response["result"] = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                                      "serverInfo": {"name": "autoresearch-executor", "version": "0.3.1"}}
+                                      "serverInfo": {"name": "autoresearch-executor", "version": "0.4.0"}}
             elif method == "tools/list":
                 response["result"] = {"tools": tool_definitions(writable)}
             elif method == "tools/call":
                 try:
                     output = await executor.call(params.get("name"), params.get("arguments") or {})
                     response["result"] = {"content": [{"type": "text", "text": json.dumps(output)}],
-                                          "isError": output["status"] in {"failed", "timed_out", "cancelled"}}
+                                          "isError": output["status"] in {"failed", "timed_out", "cancelled", "interrupted"}}
                 except Exception as exc:
                     response["result"] = {"content": [{"type": "text", "text": safe_error(exc)}], "isError": True}
             elif method == "ping":

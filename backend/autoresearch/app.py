@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import mimetypes
 import os
@@ -12,28 +11,32 @@ from urllib.parse import quote
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .store import Store, atomic_text, now, uid
 from .workflow import Engine
-from .workspace import WorkspaceConflict
+from .workspace import WorkspaceConflict, WorkspaceUploadTooLarge
 from .i18n import DEMO_PLAN_ZH, Language, request_language, translate
 from .runtime import RuntimeConfig, RuntimeManager
+from .limits import optional_positive_int, validate_message_length
+from .activity import current_job_activity
 
 
 class ProjectInput(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    goal: str = Field(default="", max_length=12000)
+    goal: str = ""
     mode: str = "autonomous"
-    max_minutes: int | None = Field(default=None, ge=1, le=10080)
+    max_minutes: int | None = Field(default=None, ge=1)
     language: Language = "zh"
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+
+    _goal_length = field_validator("goal")(validate_message_length)
 
 
 class SettingsInput(BaseModel):
     mode: str
-    max_minutes: int | None = Field(default=None, ge=1, le=10080)
+    max_minutes: int | None = Field(default=None, ge=1)
 
 
 class FileInput(BaseModel):
@@ -43,8 +46,10 @@ class FileInput(BaseModel):
 
 
 class MessageInput(BaseModel):
-    content: str = Field(min_length=1, max_length=16000)
+    content: str = Field(min_length=1)
     language: Language | None = None
+
+    _content_length = field_validator("content")(validate_message_length)
 
 
 class DemoInput(BaseModel):
@@ -59,6 +64,11 @@ class ControlInput(BaseModel):
     action: str
 
 
+class InteractionResponseInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    response: dict
+
+
 def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
     runtimes = RuntimeManager(runner)
     root = data_dir or Path(os.environ.get("AUTORESEARCH_DATA_DIR", str(Path(__file__).resolve().parents[2] / "data")))
@@ -70,10 +80,11 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
         engine.stopping = False
         store.migrate_projects()
         store.recover()
+        engine.interactions.recover()
         yield
         await engine.shutdown()
 
-    app = FastAPI(title="Auto Research", version="0.3.1", lifespan=lifespan)
+    app = FastAPI(title="Auto Research", version="0.4.0", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
     app.state.store = store
     app.state.engine = engine
@@ -124,7 +135,7 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": "0.3.1"}
+        return {"ok": True, "version": "0.4.0"}
 
     @app.get("/api/status")
     async def status():
@@ -132,9 +143,19 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
             codex = await runtimes.catalog("codex")
         except Exception as exc:
             codex = {"available": False, "error": str(exc)}
-        return {"codex": codex, "version": "0.3.1", "limits": {"project_concurrency": 1,
-                "global_concurrency": 2, "max_run_seconds": None, "upload_mb": 20,
-                "external_background_jobs": False, "local_only": True}}
+        return {"codex": codex, "version": "0.4.0", "limits": {"project_concurrency": 1,
+                "global_concurrency": engine.max_concurrent_runs, "max_run_seconds": None,
+                "upload_mb": optional_positive_int("AUTORESEARCH_MAX_UPLOAD_MB"),
+                "upload_files": optional_positive_int("AUTORESEARCH_MAX_UPLOAD_FILES"),
+                "message_chars": optional_positive_int("AUTORESEARCH_MAX_MESSAGE_CHARS"),
+                "local_only": True},
+                "capabilities": {
+                    "managed_background_jobs": {"supported": True, "scope": "platform_execution_mcp",
+                        "survive_turn_end": True, "survive_service_restart": True,
+                        "automatic_resume_after_host_restart": False},
+                    "native_background_jobs": {"scope": "native_project_session",
+                        "survive_turn_end": True, "survive_service_restart": False},
+                    "external_job_scheduler": False}}
 
     @app.get("/api/runtimes")
     async def runtime_catalog(refresh: bool = False):
@@ -171,6 +192,8 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
             return await asyncio.to_thread(method, pid, *args)
         except WorkspaceConflict as exc:
             raise HTTPException(409, str(exc))
+        except WorkspaceUploadTooLarge as exc:
+            raise HTTPException(413, str(exc))
         except FileNotFoundError:
             raise HTTPException(404, "文件不存在")
         except ValueError as exc:
@@ -221,12 +244,26 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
     async def detail(pid: str):
         return {"project": project(pid), **{plural: store.list(kind, pid) for kind, plural in [
             ("message", "messages"), ("artifact", "artifacts"), ("decision", "decisions"),
-            ("run", "runs"), ("reference", "references"), ("event", "events")]}}
+            ("run", "runs"), ("reference", "references"), ("event", "events"),
+            ("interaction", "interactions")]}}
+
+    @app.post("/api/projects/{pid}/interactions/{iid}/response")
+    async def interaction_response(pid: str, iid: str, payload: InteractionResponseInput):
+        owned(pid, iid, "interaction")
+        try:
+            result = engine.interactions.respond(pid, iid, payload.response)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        store.checkpoint(pid)
+        return result
 
     @app.get("/api/projects/{pid}/runs/{rid}/activity")
     async def run_activity(pid: str, rid: str):
         try:
-            return await asyncio.to_thread(engine.activity.get, pid, rid)
+            view = await asyncio.to_thread(engine.activity.get, pid, rid)
+            return await asyncio.to_thread(current_job_activity, view, store.project_dir(pid))
         except KeyError:
             raise HTTPException(404, "记录不存在")
         except ValueError:
@@ -251,30 +288,44 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
     @app.post("/api/projects/{pid}/references", status_code=201)
     async def references(pid: str, files: list[UploadFile] = File(...)):
         p = project(pid)
-        if len(files) > 20:
-            raise HTTPException(413, "每次最多上传20个文件")
-        pending = []
-        for file in files:
-            filename = Path((file.filename or "reference.txt").replace("\\", "/")).name
-            if filename in ("", ".", "..") or len(filename) > 200 or any(ord(c) < 32 for c in filename):
-                raise HTTPException(422, "文件名无效")
-            data = await file.read(20 * 1024 * 1024 + 1)
-            await file.close()
-            if len(data) > 20 * 1024 * 1024:
-                raise HTTPException(413, "单文件最大20MB")
-            pending.append((filename, data, file.content_type))
-        p = project(pid)
+        max_files = optional_positive_int("AUTORESEARCH_MAX_UPLOAD_FILES")
+        max_mb = optional_positive_int("AUTORESEARCH_MAX_UPLOAD_MB")
+        max_bytes = max_mb * 1024 * 1024 if max_mb else None
         refs = []
-        for original, data, mime in pending:
-            ident = uid("ref")
-            filename = f"{ident}-{original}"
-            rel = "references/" + filename
-            await file_call(pid, engine.files.create_binary, rel, data)
-            ref = store.put("reference", {"id": ident, "project_id": pid, "name": original,
-                "filename": filename, "path": rel, "size": len(data), "mime_type": mime or mimetypes.guess_type(original)[0],
-                "sha256": hashlib.sha256(data).hexdigest(), "source": "user_upload", "version": 1,
-                "created_at": now(), "is_demo": p["is_demo"]})
-            refs.append(ref)
+        try:
+            if max_files is not None and len(files) > max_files:
+                raise HTTPException(413, f"Upload exceeds the configured limit of {max_files} files")
+            pending = []
+            for file in files:
+                original = Path((file.filename or "reference.txt").replace("\\", "/")).name
+                if original in ("", ".", "..") or len(original) > 200 or any(ord(c) < 32 for c in original):
+                    raise HTTPException(422, "文件名无效")
+                # The multipart parser has already spooled the upload to disk.
+                # Validate its measured size without loading all files into RAM.
+                if max_bytes is not None and file.size is not None and file.size > max_bytes:
+                    raise HTTPException(413, f"File exceeds the configured limit of {max_mb} MiB")
+                pending.append((original, file))
+            for original, file in pending:
+                ident = uid("ref")
+                filename = f"{ident}-{original}"
+                rel = "references/" + filename
+                await file.seek(0)
+                write = asyncio.create_task(file_call(pid, engine.files.create_binary_stream, rel, file.file, max_bytes))
+                try:
+                    measured = await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    # Let the disk copy finish before closing its spooled source.
+                    await write
+                    raise
+                ref = store.put("reference", {"id": ident, "project_id": pid, "name": original,
+                    "filename": filename, "path": rel, **measured,
+                    "mime_type": file.content_type or mimetypes.guess_type(original)[0],
+                    "source": "user_upload", "version": 1,
+                    "created_at": now(), "is_demo": p["is_demo"]})
+                refs.append(ref)
+        finally:
+            for file in files:
+                await file.close()
         if refs:
             store.message(pid, "assistant", engine.text(pid,
                 f"已保存 {len(refs)} 份资料。可以在对话里说明如何使用。",
@@ -338,10 +389,13 @@ def create_app(data_dir: Path | None = None, runner=None) -> FastAPI:
     async def control(pid: str, payload: ControlInput):
         p = project(pid)
         if payload.action in ("pause", "cancel"):
-            engine.cancel(pid, "paused" if payload.action == "pause" else "cancelled")
+            try:
+                await engine.cancel(pid, "paused" if payload.action == "pause" else "cancelled")
+            except Exception as exc:
+                raise HTTPException(503, str(exc)) from exc
             store.message(pid, "assistant", engine.text(pid,
-                "已请求中断当前 agent，已有文件与对话会保留。独立外部作业的状态需要另行核对。",
-                "Requested interruption of the agent. Files and conversation are preserved; independently launched external jobs need their own status check."), agent_role="system")
+                "已停止该项目的 agent 与平台管理的实验进程，已有文件与对话保留。外部集群等独立服务上的作业需另行核对。",
+                "Stopped this project's agent and managed experiment processes. Files and conversation are preserved; jobs on independent services such as external clusters need a separate status check."), agent_role="system")
         elif payload.action == "resume":
             if engine.active(pid):
                 raise HTTPException(409, "当前步骤尚未退出，不能重复启动")

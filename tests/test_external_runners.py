@@ -9,10 +9,10 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from autoresearch.acp_transport import (AcpClient, AcpRunner, check_foreground,
-    safe_error, sandbox_backend, start_terminal, write_workspace_text)
+from autoresearch.acp_transport import (AcpClient, AcpRunner,
+    safe_error, sandbox_backend, start_terminal)
 from autoresearch.external_runners import KimiRunner, QwenRunner
 
 
@@ -123,18 +123,65 @@ class ExternalRunnerTests(unittest.IsolatedAsyncioTestCase):
         methods = [m.get("method") for m in calls]
         self.assertLess(methods.index("session/set_config_option"), methods.index("session/prompt"))
         self.assertNotIn("authenticate", methods)
+        self.assertNotIn("session/set_mode", methods)
+
+    async def test_permission_modes_are_inherited_unless_explicitly_selected(self):
+        client = AsyncMock()
+        client.session_id = "test-session"
+        runner = self.runner()
+        await runner.configure_session(client, {}, "researcher")
+        client.request.assert_not_awaited()
+        runner.runtime["permission_mode"] = "custom"
+        await runner.configure_session(client, {"modes": {"availableModes": [{"id": "custom"}]}}, "researcher")
+        client.request.assert_awaited_once_with("session/set_mode", {"sessionId": "test-session", "modeId": "custom"})
+        with self.assertRaisesRegex(Exception, "not advertised"):
+            await runner.configure_session(client, {}, "researcher")
+        client.request.reset_mock()
+        await runner.configure_session(client, {"configOptions": [{"id": "approval", "category": "mode",
+            "options": [{"value": "custom"}]}]}, "researcher")
+        client.request.assert_awaited_once_with("session/set_config_option",
+            {"sessionId": "test-session", "configId": "approval", "value": "custom"})
+
+    async def test_requested_lines_of_large_dataset_remain_readable(self):
+        path = self.workspace / "dataset.csv"
+        path.write_text("column\n" + "value\n" * 800_000)
+        client = AcpClient([], self.workspace, {}, "researcher", self.event)
+        client.send = AsyncMock()
+        await client._handle_request({"id": 1, "method": "fs/read_text_file",
+            "params": {"path": str(path), "line": 2, "limit": 2}})
+        self.assertEqual(client.send.call_args.args[0]["result"]["content"], "value\nvalue\n")
+
+    async def test_native_permission_waits_for_actual_user_response(self):
+        waiting = asyncio.Event()
+        answer = asyncio.get_running_loop().create_future()
+        async def callback(event):
+            await self.event(event)
+            if event["type"] == "interaction_request":
+                waiting.set()
+                return await answer
+        task = asyncio.create_task(self.runner("approval").run(self.workspace, "x", callback, self.cancel))
+        await asyncio.wait_for(waiting.wait(), 2)
+        self.assertFalse(task.done())
+        answer.set_result({"outcome": {"outcome": "selected", "optionId": "allow"}})
+        result = await asyncio.wait_for(task, 3)
+        self.assertIsNone(result.error)
+        calls = [json.loads(line) for line in (self.root / "protocol.jsonl").read_text().splitlines()]
+        self.assertEqual(next(c["result"] for c in calls if c.get("id") == 900),
+            {"outcome": {"outcome": "selected", "optionId": "allow"}})
 
     async def test_legacy_model_protocol_is_supported(self):
         result = await self.run_agent(self.runner("legacy", runtime={"model":"provider/alternate"}))
         self.assertIsNone(result.error)
         self.assertEqual(next(e for e in self.events if e["type"] == "started")["payload"]["resolved_runtime"]["model"], "provider/alternate")
 
-    async def test_unknown_model_and_effort_are_not_silently_ignored(self):
+    async def test_explicit_model_and_effort_are_validated_by_native_agent(self):
         for runtime in ({"model":"does-not-exist"}, {"effort":"unsupported"}):
             with self.subTest(runtime=runtime):
                 result = await self.run_agent(self.runner(runtime=runtime))
-                self.assertIsNotNone(result.error)
-                self.assertNotIn('"method": "session/prompt"', (self.root / "protocol.jsonl").read_text())
+                self.assertIsNone(result.error)
+                calls = [json.loads(line) for line in (self.root / "protocol.jsonl").read_text().splitlines()]
+                self.assertTrue(any(c.get("method") == "session/set_config_option" and c["params"]["value"] in runtime.values() for c in calls))
+                self.assertTrue(any(c.get("method") == "session/prompt" for c in calls))
 
     async def test_status_is_no_prompt_and_unauth_not_ready(self):
         result = await self.runner("unauth").status()
@@ -184,13 +231,13 @@ class ExternalRunnerTests(unittest.IsolatedAsyncioTestCase):
         calls = [json.loads(l) for l in (self.root / "protocol.jsonl").read_text().splitlines()]
         self.assertFalse(any(m.get("method") in {"session/new", "session/prompt"} for m in calls))
 
-    async def test_worker_can_write_but_cannot_escape(self):
+    async def test_worker_file_operations_use_ordinary_os_access(self):
         result = await self.run_agent(self.runner("write"), role="worker")
         self.assertIsNone(result.error)
         self.assertEqual((self.workspace / "result.txt").read_text(), "created")
         result = await self.run_agent(self.runner("escape"), role="worker")
-        self.assertIn("blocked:", result.error)
-        self.assertFalse((self.root / "outside" / "result.txt").exists())
+        self.assertIsNone(result.error)
+        self.assertEqual((self.root / "outside" / "result.txt").read_text(), "created")
 
     async def test_invalid_json_and_early_eof_are_errors(self):
         for mode in ("invalid", "eof"):
@@ -216,14 +263,33 @@ class ExternalRunnerTests(unittest.IsolatedAsyncioTestCase):
             state = (await proc.communicate())[0].decode().strip()
             self.assertTrue(not state or state.startswith("Z"), state)
 
-    async def test_qwen_command_disables_native_execution_and_uses_one_executor(self):
+    async def test_qwen_native_shell_and_config_are_preserved(self):
         runner = self.runner(cls=QwenRunner)
-        async with runner.launch(self.workspace, "worker", False) as (command, env, servers):
+        with patch.dict(os.environ, {"AUTORESEARCH_EXECUTION_BACKEND": "native"}):
+            async with runner.launch(self.workspace, "worker", True) as (command, env, servers):
+                self.assertNotIn("--exclude-tools", command)
+                self.assertNotIn("--approval-mode", command)
+                self.assertNotIn("--mcp-config", command)
+
+    async def test_qwen_compatibility_executor_preserves_host_environment(self):
+        runner = self.runner(cls=QwenRunner)
+        settings = {"AUTORESEARCH_EXECUTION_BACKEND": "landlock", "AUTORESEARCH_SANDBOX_UID": "999",
+                    "AUTORESEARCH_SANDBOX_GID": "996", "AUTORESEARCH_SANDBOX_GPU": "auto",
+                    "AUTORESEARCH_SANDBOX_IDENTITY_DIR": "/opt/identity", "CUDA_VISIBLE_DEVICES": "0",
+                    "OPENAI_API_KEY": "do-not-forward"}
+        with patch.dict(os.environ, settings):
+          async with runner.launch(self.workspace, "worker", False) as (command, env, servers):
             self.assertNotIn("--bare", command)
             self.assertNotIn("--yolo", command)
+            self.assertNotIn("--approval-mode", command)
             self.assertIn("run_shell_command", command[command.index("--exclude-tools") + 1])
             config = json.loads(command[command.index("--mcp-config") + 1])
             self.assertEqual(list(config["mcpServers"]), ["autoresearch"])
+            mcp_env = config["mcpServers"]["autoresearch"]["env"]
+            for key, value in settings.items():
+                if key != "OPENAI_API_KEY":
+                    self.assertEqual(mcp_env[key], value)
+            self.assertNotIn("OPENAI_API_KEY", mcp_env)
             self.assertNotIn("--chat-recording=false", command)
             self.assertNotIn("skill", command[command.index("--exclude-tools") + 1].split(","))
             self.assertNotIn("--allowed-mcp-server-names", command)
@@ -247,30 +313,9 @@ class ExternalRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(home.exists())
             self.assertIn("must-not-run", (source / "config.toml").read_text())
 
-    def test_symlink_and_parent_swap_do_not_redirect_host_write(self):
-        folder = self.workspace / "folder"
-        folder.mkdir()
-        old = self.workspace / "old"
-        outside = self.root / "outside"
-        actual_open = os.open
-        swapped = False
-        def racing_open(path, flags, *args, **kwargs):
-            nonlocal swapped
-            if path == "folder" and not swapped:
-                swapped = True
-                folder.rename(old)
-                folder.symlink_to(outside, target_is_directory=True)
-            return actual_open(path, flags, *args, **kwargs)
-        with patch("autoresearch.acp_transport.os.open", side_effect=racing_open):
-            with self.assertRaises(Exception):
-                write_workspace_text(self.workspace, str(folder / "result.txt"), "bad")
-        self.assertFalse((outside / "result.txt").exists())
-
-    def test_secret_redaction_includes_json_and_background_args(self):
+    def test_secret_redaction_includes_json(self):
         value = safe_error('{"api_key":"FAKE_TEST_CREDENTIAL_123","secret":"FAKE_TEST_SECRET_456"}')
         self.assertNotIn("FAKE_TEST", value)
-        with self.assertRaises(Exception):
-            check_foreground({"command":"/bin/sh","args":["-c","sleep 10 &"]})
 
 
 class SandboxTests(unittest.IsolatedAsyncioTestCase):
@@ -303,8 +348,10 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
                     await process.wait()
 
     async def test_real_terminal_write_boundary(self):
+        configured = "seatbelt" if sys.platform == "darwin" else "bubblewrap"
+        self.enterContext(patch.dict(os.environ, {"AUTORESEARCH_EXECUTION_BACKEND": configured}))
         if not sandbox_backend():
-            self.skipTest("OS sandbox is not installed")
+            self.skipTest("Optional legacy confinement is not installed")
         with tempfile.TemporaryDirectory(prefix="external-sandbox-test-") as directory:
             root = Path(directory)
             workspace = root / "workspace"

@@ -72,7 +72,7 @@ function ActivityPanel({ projectId, run, runs, onChoose, pickerLabel, initialOpe
       } finally {
         if (!stopped) {
           setLoading(false)
-          if (active || failed || catchingUp) timer = setTimeout(fetchActivity, 2000)
+          if (active || expanded || failed || catchingUp) timer = setTimeout(fetchActivity, 2000)
         }
       }
     }
@@ -108,7 +108,7 @@ function ActivityRow({ item, active, runStatus }: { item: ActivityItem; active: 
   const { t, locale } = useI18n()
   // A stale response must never leave a spinner on a stopped run or invent
   // successful tool completion when the final tool event was not recorded.
-  const state = item.status === 'running' && !active ? (runStatus === 'cancelled' ? 'cancelled' : 'interrupted') : item.status
+  const state = item.status === 'running' && !active && !item.id.startsWith('job:') ? (runStatus === 'cancelled' ? 'cancelled' : 'interrupted') : item.status
   const Icon = icons[item.kind] || Wrench
   const timestamp = item.finished_at || item.started_at
   const time = timestamp ? new Date(timestamp).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : null

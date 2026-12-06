@@ -470,3 +470,14 @@ html[lang='en'] .mode-label { white-space: normal; }
 .runtime-resources dl > div { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 10px; }
 .runtime-resources dt { color: var(--subtle); }
 .runtime-resources dd { margin: 0; overflow-wrap: anywhere; }
+
+.native-interactions:empty { display: none; }
+.native-interaction { margin: 18px 0; padding: 18px; border: 1px solid #dedede; border-radius: 14px; background: #fff; }
+.native-interaction pre { max-height: 260px; overflow: auto; padding: 10px; background: #f5f5f5; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.native-interaction fieldset { margin: 14px 0; padding: 0; border: 0; }
+.native-interaction legend { margin-bottom: 8px; font-weight: 500; }
+.native-interaction input:not([type=radio]), .native-interaction textarea { width: 100%; padding: 9px; border: 1px solid #ddd; border-radius: 7px; }
+.interaction-option { display: flex; align-items: baseline; gap: 8px; margin: 8px 0; }
+.interaction-option small { display: block; color: #666; }
+.interaction-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.interaction-actions button, .native-interaction form > button { padding: 7px 12px; border: 1px solid #ddd; border-radius: 7px; background: #f7f7f7; cursor: pointer; }

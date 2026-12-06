@@ -19,7 +19,7 @@ export const runtimeStatusKey = (runtime?: RuntimeInfo): TranslationKey => runti
 export function RuntimeFields({ value, onChange, runtimes, disabled = false }: {
   value: RuntimeConfig; onChange: (value: RuntimeConfig) => void; runtimes: RuntimeInfo[]; disabled?: boolean
 }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const id = useId()
   const runtime = runtimes.find(item => item.id === value.agent)
   const models = runtime?.models || []
@@ -47,6 +47,12 @@ export function RuntimeFields({ value, onChange, runtimes, disabled = false }: {
       {efforts.map(effort => <option key={effort} value={effort}>{effortLabel(effort, t)}</option>)}
     </select></div>}
     {!runtimes.length ? <p className="runtime-help">{t('runtime.loading')}</p> : !runtime?.ready ? <p className="runtime-help">{t('runtime.setup', { agent: runtimeName(value, runtimes) })}</p> : !models.length ? <p className="runtime-help">{t('runtime.noModels')}</p> : null}
+    <details className="runtime-diagnostic"><summary>{locale === 'zh' ? '手动填写模型配置' : 'Custom model settings'}</summary>
+      <div className="runtime-field"><label htmlFor={`${id}-custom-model`}>{locale === 'zh' ? '模型 ID' : 'Model ID'}</label><input id={`${id}-custom-model`} value={value.model || ''} disabled={disabled} onChange={event => onChange({ ...value, model: event.target.value || null, provider: null, effort: null })} /></div>
+      <div className="runtime-field"><label htmlFor={`${id}-custom-provider`}>{locale === 'zh' ? '提供方 ID（可选）' : 'Provider ID (optional)'}</label><input id={`${id}-custom-provider`} value={value.provider || ''} disabled={disabled} onChange={event => onChange({ ...value, provider: event.target.value || null })} /></div>
+      <div className="runtime-field"><label htmlFor={`${id}-custom-effort`}>{locale === 'zh' ? '推理强度 ID（可选）' : 'Reasoning effort ID (optional)'}</label><input id={`${id}-custom-effort`} value={value.effort || ''} disabled={disabled} onChange={event => onChange({ ...value, effort: event.target.value || null })} /></div>
+      <p>{locale === 'zh' ? '留空跟随原生配置；是否支持由所选 agent 验证。' : 'Leave empty to use native defaults. The selected agent validates support.'}</p>
+    </details>
     <ExecutionCapabilities runtime={runtime} />
     {runtime?.error && <details className="runtime-diagnostic"><summary>{t(runtimeStatusKey(runtime))}</summary><p>{runtime.error}</p></details>}
   </div>

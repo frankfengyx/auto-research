@@ -16,6 +16,7 @@ from .store import atomic_text, now
 MAX_ITEMS = 64
 MAX_BYTES = 60 * 1024  # leave space for API envelope below 64 KiB
 READ_BYTES = 512 * 1024
+SNAPSHOT_VERSION = 2
 TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
 
 
@@ -99,7 +100,7 @@ def _job_result(item):
                 pass
     return next((value for value in candidates if isinstance(value, dict)
                  and isinstance(value.get("job_id"), str) and value.get("status") in
-                 {"running", "completed", "failed", "timed_out", "cancelled"}), None)
+                 {"starting", "running", "completed", "failed", "timed_out", "cancelled", "interrupted"}), None)
 
 
 def project_event(event: dict, root: Path) -> dict | None:
@@ -111,7 +112,7 @@ def project_event(event: dict, root: Path) -> dict | None:
     at = event.get("at") or now()
     if typ in {"assistant_delta", "usage"}:
         return None
-    if typ == "retrying":
+    if typ == "retrying" or (typ == "error" and payload.get("willRetry") is True):
         retry = payload.get("retry")
         return {"id": "retry", "kind": "retry", "status": "running", "label": "Reconnecting",
                 "detail": f"Retry {retry}" if isinstance(retry, int) else "Retrying model connection", "started_at": at}
@@ -189,7 +190,7 @@ def project_event(event: dict, root: Path) -> dict | None:
         if item.get("tool") == "execute":
             activity["_replaces"] = activity["id"]
         activity["id"] = "job:" + job["job_id"][:160]
-        activity["status"] = "failed" if job["status"] == "timed_out" else job["status"]
+        activity["status"] = {"timed_out": "failed", "starting": "running"}.get(job["status"], job["status"])
         if activity["status"] == "running":
             activity.pop("finished_at", None)
             activity["started_at"] = at
@@ -215,7 +216,7 @@ class ActivityProjection:
         if path.exists() and path.stat().st_size <= 64 * 1024:
             try:
                 saved = json.loads(path.read_text())
-                if saved.get("version") == 1 and isinstance(saved.get("items"), list):
+                if saved.get("version") == SNAPSHOT_VERSION and isinstance(saved.get("items"), list):
                     state.update(saved)
             except (ValueError, OSError):
                 pass
@@ -268,7 +269,7 @@ class ActivityProjection:
             state["truncated"] = True
 
     def _save(self, pid, rid, state):
-        atomic_text(self.store.safe_path(pid, f"logs/{rid}-activity.json"), json.dumps({"version": 1, **state}, ensure_ascii=False))
+        atomic_text(self.store.safe_path(pid, f"logs/{rid}-activity.json"), json.dumps({**state, "version": SNAPSHOT_VERSION}, ensure_ascii=False))
 
     def publish(self, pid, rid, event, offset):
         # A token delta never even opens the snapshot or performs a DB update.
@@ -347,7 +348,7 @@ class ActivityProjection:
             # Only the canonical run record controls the stage's terminal state.
             if status in TERMINAL:
                 for item in items:
-                    if item["status"] == "running":
+                    if item["status"] == "running" and not re.fullmatch(r"job:job_[0-9a-f]{32}", item["id"]):
                         item["status"] = ("completed" if item["kind"] == "retry" and status == "completed" else
                                           "cancelled" if status == "cancelled" else "interrupted")
                         item["finished_at"] = run.get("finished_at")
@@ -355,6 +356,58 @@ class ActivityProjection:
                 items.insert(0, {"id": "run-stage", "kind": "stage", "status": status if status in TERMINAL else "running",
                     "label": "Research stage", "started_at": run.get("created_at"), "finished_at": run.get("finished_at")})
             for item in items:
-                item["id"] = rid + ":" + hashlib.sha256(item["id"].encode()).hexdigest()[:20]
+                # Platform job IDs are public handles with their own lifecycle.
+                # Keep those recognizable without exposing arbitrary native IDs.
+                if not re.fullmatch(r"job:job_[0-9a-f]{32}", item["id"]):
+                    item["id"] = rid + ":" + hashlib.sha256(item["id"].encode()).hexdigest()[:20]
             return {"run_id": rid, "items": items, "updated_at": run.get("finished_at") or state["updated_at"],
                     "source": source, "truncated": bool(state["truncated"]), "catching_up": pending}
+
+
+def current_job_activity(view: dict, root: Path) -> dict:
+    """Overlay current managed-job state without rewriting historical events."""
+    from .persistent_jobs import JobStore
+
+    result = deepcopy(view)
+    entries = [item for item in result["items"] if re.fullmatch(r"job:job_[0-9a-f]{32}", item["id"])]
+    if not entries:
+        return result
+    registry = None
+    failure = None
+    try:
+        registry = JobStore(root)
+    except Exception as exc:
+        failure = exc
+    for item in entries:
+        try:
+            if failure is not None:
+                raise failure
+            state = registry.read(item["id"][4:])
+            status = state.get("status")
+            if status not in {"starting", "running", "completed", "failed", "cancelled", "timed_out", "interrupted"}:
+                raise ValueError("Unknown managed job state")
+            item["status"] = {"starting": "running", "timed_out": "failed"}.get(status, status)
+            item["status_source"] = "managed_job_registry"
+            item.pop("exit_code", None)
+            if item["status"] in {"running", "interrupted"}:
+                item.pop("finished_at", None)
+            else:
+                if state.get("finished_at"):
+                    item["finished_at"] = state["finished_at"]
+                if type(state.get("exit_code")) is int:
+                    item["exit_code"] = state["exit_code"]
+            if state.get("error"):
+                item["detail"] = clean(str(state["error"]), root, 1000)
+            elif status == "interrupted":
+                item["detail"] = "The command supervisor is no longer present; the job outcome is unknown."
+        except Exception as exc:
+            item["status"] = "interrupted"
+            item["status_source"] = "managed_job_registry"
+            item.pop("finished_at", None)
+            item.pop("exit_code", None)
+            reason = clean(str(exc) or type(exc).__name__, root, 500)
+            item["detail"] = "Managed job status could not be confirmed; inspect existing logs/files before restarting. " + reason
+    while len(result["items"]) > 1 and len(json.dumps(result, ensure_ascii=False).encode()) > MAX_BYTES:
+        result["items"].pop(1)  # Keep the run heading and latest visible activity.
+        result["truncated"] = True
+    return result

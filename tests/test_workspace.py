@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from io import BytesIO
 from pathlib import Path
 import stat
 import threading
@@ -9,7 +10,7 @@ import threading
 import pytest
 
 from autoresearch.store import Store
-from autoresearch.workspace import MAX_TEXT_BYTES, WorkspaceConflict, WorkspaceService
+from autoresearch.workspace import MAX_TEXT_BYTES, WorkspaceConflict, WorkspaceService, WorkspaceUploadTooLarge
 
 
 @pytest.fixture
@@ -76,6 +77,47 @@ def test_directory_tracks_real_files_and_skips_internal_and_links(workspace, tmp
     (base / "fresh.md").write_text("created by an agent without a DB record")
     assert "fresh.md" in {f["path"] for f in service.list_files(pid)["files"]}
     assert files["memory/user.md"]["editable"] is True
+
+
+def test_native_skill_folders_are_editable_and_tracked_without_auth_state(workspace):
+    store, service, pid = workspace
+    service.ensure(pid)
+    base = store.project_dir(pid)
+    for root in (".agents", ".codex"):
+        path = f"{root}/skills/my-research/SKILL.md"
+        result = service.write_file(pid, path, "My editable native guidance", None)
+        assert service.read_file(pid, path)["text"] == result["text"]
+        assert service.versions(pid, path)["versions"][0]["actor"] == "user"
+        (base / path).write_text("Agent improved the guidance")
+        (base / root / "auth.json").write_text("private-account-state")
+        (base / root / "skills/my-research/.env").write_text("private-key")
+        for private in (f"{root}/auth.json", f"{root}/skills/my-research/.env"):
+            with pytest.raises(ValueError):
+                service.read_file(pid, private)
+    assert service.capture(pid, "agent", "run_native")["captured"] == 2
+    files = {f["path"]: f for f in service.list_files(pid)["files"]}
+    for root in (".agents", ".codex"):
+        path = f"{root}/skills/my-research/SKILL.md"
+        assert files[path]["editable"] and files[path]["category"] == "skill"
+        assert service.versions(pid, path)["versions"][0]["run_id"] == "run_native"
+        assert f"{root}/auth.json" not in files
+        assert f"{root}/skills/my-research/.env" not in files
+
+
+def test_binary_upload_streams_bounded_chunks_and_cleans_failed_upload(workspace):
+    store, service, pid = workspace
+    data = b"large input" * 300000
+    class BoundedReader(BytesIO):
+        def read(self, size=-1):
+            assert 0 < size <= 1024 * 1024
+            return super().read(size)
+    measured = service.create_binary_stream(pid, "references/stream.bin", BoundedReader(data))
+    assert measured == {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    assert (store.project_dir(pid) / "references/stream.bin").read_bytes() == data
+    with pytest.raises(WorkspaceUploadTooLarge, match="configured limit"):
+        service.create_binary_stream(pid, "references/too-big.bin", BoundedReader(data), 1024)
+    root = store.project_dir(pid) / "references"
+    assert not (root / "too-big.bin").exists() and not list(root.glob(".upload-*"))
 
 
 @pytest.mark.parametrize("path", ["../outside", "/etc/passwd", "workspace/../../x", "a\\b", "./a", "a//b", ".git/config", "logs/run.jsonl", "checkpoint.json", "a\x00b"])

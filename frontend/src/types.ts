@@ -4,7 +4,7 @@ export interface RuntimeModel { id: string; name: string; provider: string | nul
 export interface ExecutionInfo {
   backend?: string; ready?: boolean; gpu?: boolean;
   gpu_details?: {
-    mode: 'auto' | 'off'; physical_present: boolean; devices: string[];
+    mode: 'auto' | 'off' | 'host'; physical_present: boolean; devices: string[];
     driver: { available: boolean; device_count: number; error?: string };
     framework: { python?: string; status?: string; torch_version?: string; cuda_version?: string; cuda_available: boolean; compute_ok: boolean; device_name?: string; error?: string };
   }
@@ -18,7 +18,7 @@ export interface Decision { id: string; type?: string; kind?: string; title: str
 export interface Reference { id: string; mime_type?: string; name?: string; filename?: string; size?: number; created_at?: string; [key: string]: unknown }
 export interface Run { id: string; role?: string; agent_role?: string; status: string; summary?: string; stage?: string; requested_runtime?: RuntimeConfig | null; resolved_runtime?: RuntimeConfig | null; is_demo?: boolean; [key: string]: unknown }
 export interface Event { id?: string; type?: string; content?: string; message?: string; created_at?: string; [key: string]: unknown }
-export interface ProjectDetail { project: Project; messages: Message[]; artifacts: Artifact[]; decisions: Decision[]; runs: Run[]; references: Reference[]; events: Event[] }
+export interface ProjectDetail { project: Project; messages: Message[]; artifacts: Artifact[]; decisions: Decision[]; runs: Run[]; references: Reference[]; events: Event[]; interactions?: NativeInteraction[] }
 export interface Status { ready?: boolean; codex_available?: boolean; authenticated?: boolean; status?: string; message?: string; [key: string]: unknown }
 export type ActivityKind = 'stage' | 'tool' | 'command' | 'file' | 'web' | 'commentary' | 'plan' | 'retry'
 export type ActivityState = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'info'
@@ -29,3 +29,5 @@ export interface WorkspaceFile { path: string; name: string; size: number; mime_
 export interface FileContent { path: string; text: string | null; sha256: string | null; mime_type: string; size: number; previewable: boolean; editable: boolean; deleted?: boolean; version?: FileVersion }
 export interface FileVersion { id: string; sha256: string | null; size: number; created_at: string; actor: string; run_id: string | null; deleted: boolean }
 export interface ProjectPreferences { mode: 'autonomous' | 'collaborative'; max_minutes: number | null }
+
+export interface NativeInteraction { id: string; agent: string; method: string; params: Record<string, unknown>; status: string }

@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 import hashlib
+from io import BytesIO
 import json
 import mimetypes
 import os
@@ -23,6 +24,7 @@ MAX_FILES = 2000
 MAX_SCAN_ENTRIES = 12000
 SKIP_DIRS = frozenset({"node_modules", "venv", "__pycache__", "dist", "build", "target"})
 INTERNAL_ROOTS = frozenset({"logs", "sessions", "checkpoint.json", "project_context.json"})
+NATIVE_SKILL_ROOTS = frozenset({".agents", ".codex"})
 _PID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _VERSION = re.compile(r"[0-9a-f]{32}\Z")
 _LOCKS: dict[str, threading.RLock] = {}
@@ -36,11 +38,17 @@ class WorkspaceConflict(ValueError):
     """The file changed after the version the user edited was read."""
 
 
+class WorkspaceUploadTooLarge(ValueError):
+    """An upload exceeded an explicitly configured operator limit."""
+
+
 def _mime(path: str) -> str:
     return mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
 def _category(path: str) -> str:
+    if path.startswith((".agents/skills/", ".codex/skills/")):
+        return "skill"
     return {"skills": "skill", "memory": "memory", "references": "reference",
             "artifacts": "artifact"}.get(path.split("/", 1)[0], "file")
 
@@ -61,13 +69,15 @@ def _relative(value: str) -> str:
     parts = value.split("/")
     if path.is_absolute() or any(p in {"", ".", ".."} for p in parts) or len(value) > 2048:
         raise ValueError("Invalid workspace path")
-    if parts[0] in INTERNAL_ROOTS or any(p.startswith(".") or p in SKIP_DIRS for p in parts):
+    native_skill = len(parts) > 2 and parts[0] in NATIVE_SKILL_ROOTS and parts[1] == "skills"
+    visible_parts = parts[1:] if native_skill else parts
+    if parts[0] in INTERNAL_ROOTS or any(p.startswith(".") or p in SKIP_DIRS for p in visible_parts):
         raise ValueError("This path is internal or excluded from the workspace browser")
     return path.as_posix()
 
 
 def _tracked(path: str) -> bool:
-    return path == "RESEARCH.md" or path.startswith(("memory/", "skills/"))
+    return path == "RESEARCH.md" or path.startswith(("memory/", "skills/", ".agents/skills/", ".codex/skills/"))
 
 
 class WorkspaceService:
@@ -165,9 +175,13 @@ class WorkspaceService:
                         truncated = True
                         break
                     name = entry.name
-                    if name.startswith(".") or name in SKIP_DIRS or any(ord(c) < 32 for c in name) or (not prefix and name in INTERNAL_ROOTS):
+                    # Traverse only native skill folders, never agent auth/config state.
+                    native_root = not prefix and name in NATIVE_SKILL_ROOTS
+                    if (name.startswith(".") and not native_root) or name in SKIP_DIRS or any(ord(c) < 32 for c in name) or (not prefix and name in INTERNAL_ROOTS):
                         continue
-                    if tracked_only and not prefix and name not in {"memory", "skills", "RESEARCH.md"}:
+                    if prefix in NATIVE_SKILL_ROOTS and name != "skills":
+                        continue
+                    if tracked_only and not prefix and name not in {"memory", "skills", "RESEARCH.md", *NATIVE_SKILL_ROOTS}:
                         continue
                     path = f"{prefix}/{name}" if prefix else name
                     try:
@@ -179,6 +193,8 @@ class WorkspaceService:
                             finally:
                                 os.close(child)
                         elif stat.S_ISREG(info.st_mode):
+                            if native_root or prefix in NATIVE_SKILL_ROOTS:
+                                continue
                             editable = False
                             mime = _mime(path)
                             binary_type = mime == "application/pdf" or mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml"
@@ -261,20 +277,31 @@ class WorkspaceService:
         return self._read(pid, path)
 
     def create_binary(self, pid: str, path: str, data: bytes) -> None:
+        self.create_binary_stream(pid, path, BytesIO(data))
+
+    def create_binary_stream(self, pid: str, path: str, stream, max_bytes: int | None = None) -> dict:
         """Atomically add an upload without following or replacing existing paths."""
         path = _relative(path)
         self.ensure(pid)
         with self._parent(pid, path, create=True) as (parent, name):
             temp = f".upload-{uuid.uuid4().hex}.tmp"
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o644, dir_fd=parent)
+            size = 0
+            digest = hashlib.sha256()
             try:
                 with os.fdopen(fd, "wb") as file:
-                    file.write(data)
+                    while chunk := stream.read(1024 * 1024):
+                        size += len(chunk)
+                        if max_bytes is not None and size > max_bytes:
+                            raise WorkspaceUploadTooLarge(f"File exceeds the configured limit of {max_bytes} bytes")
+                        digest.update(chunk)
+                        file.write(chunk)
                     file.flush()
                     os.fsync(file.fileno())
                 os.link(temp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
             finally:
                 os.unlink(temp, dir_fd=parent)
+        return {"size": size, "sha256": digest.hexdigest()}
 
     def open_download(self, pid: str, path: str):
         """Return an anchored regular-file descriptor; later path swaps cannot redirect it."""

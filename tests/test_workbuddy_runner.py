@@ -20,7 +20,7 @@ def options():
 args=sys.argv[1:]
 assert "--acp" in args and "--strict-mcp-config" not in args
 assert "--dangerously-skip-permissions" not in args and "-y" not in args
-assert args[args.index("--permission-mode")+1]=="default"
+assert "--permission-mode" not in args
 assert "--no-session-persistence" not in args
 for line in sys.stdin:
  m=json.loads(line); method=m.get("method"); params=m.get("params",{}); result={}
@@ -60,30 +60,23 @@ class WorkBuddyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(AcpError, "provider override"):
             await runner.configure_session(None, {}, "worker")
 
-    def test_fetch_obeys_explicit_setting_for_all_roles(self):
-        runner = WorkBuddyRunner(binary="codebuddy")
-        async def record(event): pass
-        for role, allow_web, expected in (("lead", True, True), ("reviewer", False, False),
-                                          ("worker", True, True)):
-            client = WorkBuddyClient(runner.cli_command(Path("."), role, allow_web),
-                                     Path("."), {"AUTORESEARCH_ALLOW_WEB":"1" if allow_web else "0"}, role, record)
-            self.assertEqual(client.permission({"toolCall": {"kind": "fetch"}}), expected)
-
     def test_native_capabilities_and_session_storage_preserved_without_permission_bypass(self):
         runner = WorkBuddyRunner(binary="codebuddy")
         for role in ("researcher", "lead", "worker", "reviewer"):
             command = runner.cli_command(Path("."), role, True)
             for flag in ("--dangerously-skip-permissions", "--tools", "--no-session-persistence", "--strict-mcp-config", "--settings"):
                 self.assertNotIn(flag, command)
-            self.assertEqual(command[command.index("--permission-mode") + 1], "default")
+            self.assertNotIn("--permission-mode", command)
 
-    def test_auth_and_native_settings_preserved_without_inherited_permission_bypass(self):
+    def test_auth_and_native_permission_settings_are_preserved(self):
         with patch.dict(os.environ, {"CODEBUDDY_API_KEY": "test-only-credential",
-                                     "CODEBUDDY_IS_SANDBOX": "1", "CODEBUDDY_PLUGIN_DIRS": "untrusted"}):
+                                     "CODEBUDDY_IS_SANDBOX": "1", "CODEBUDDY_PERMISSION_MODE": "acceptEdits",
+                                     "CODEBUDDY_PLUGIN_DIRS": "configured"}):
             env = WorkBuddyRunner().child_environment()
         self.assertEqual(env["CODEBUDDY_API_KEY"], "test-only-credential")
-        self.assertNotIn("CODEBUDDY_IS_SANDBOX", env)
-        self.assertEqual(env["CODEBUDDY_PLUGIN_DIRS"], "untrusted")
+        self.assertEqual(env["CODEBUDDY_IS_SANDBOX"], "1")
+        self.assertEqual(env["CODEBUDDY_PERMISSION_MODE"], "acceptEdits")
+        self.assertEqual(env["CODEBUDDY_PLUGIN_DIRS"], "configured")
         self.assertNotIn("CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS", env)
         self.assertNotIn("CODEBUDDY_DISABLE_AUTO_MEMORY", env)
 

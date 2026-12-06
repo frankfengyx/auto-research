@@ -127,20 +127,33 @@ def test_queued_task_keeps_snapshot_and_projects_do_not_leak(tmp_path):
         assert done["project"]["runtime"]["agent"] == "kimi"
 
 
-def test_unsupported_model_effort_and_unready_are_explicit(tmp_path):
+def test_explicit_model_provider_and_effort_reach_native_runtime(tmp_path):
+    app, ledger = fixture_app(tmp_path)
+    with TestClient(app) as client:
+        runtime = {"agent": "codex", "model": "new-model-not-in-catalog", "provider": "custom-provider", "effort": "ultra"}
+        pid = create(client, runtime=runtime)
+        client.post(f"/api/projects/{pid}/messages", json={"content": "Explain"})
+        detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "idle")
+        assert ledger[0]["runtime"] == runtime
+        assert detail["runs"][0]["resolved_runtime"] == runtime
+
+
+def test_native_validation_failure_and_unready_are_explicit(tmp_path):
     app, ledger = fixture_app(tmp_path)
     class UnreadyFixture(ConfiguredFixture):
         async def status(self):
             return {"installed": True, "ready": False, "error": "Sign in first"}
+    class NativeRejectingFixture(ConfiguredFixture):
+        async def run(self, **kwargs):
+            raise RuntimeError("Native runtime rejected unsupported model")
     app.state.runtimes.factories["kimi"] = lambda runtime: UnreadyFixture(runtime, ledger)
+    app.state.runtimes.factories["codex"] = lambda runtime: NativeRejectingFixture(runtime, ledger)
     with TestClient(app) as client:
-        for runtime, expected in [(config("missing"), "model is not available"),
-                                  (config("configured-a", effort="ultra"), "effort is not supported")]:
-            pid = create(client, runtime=runtime)
-            client.post(f"/api/projects/{pid}/messages", json={"content": "Explain"})
-            detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "failed")
-            assert expected in detail["runs"][0]["error"]
-            assert detail["runs"][0]["resolved_runtime"] is None
+        pid = create(client, runtime=config("missing"))
+        client.post(f"/api/projects/{pid}/messages", json={"content": "Explain"})
+        detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "failed")
+        assert detail["runs"][0]["error"] == "Native runtime rejected unsupported model"
+        assert detail["runs"][0]["resolved_runtime"] is None
         pid = create(client, runtime=config(agent="kimi"))
         client.post(f"/api/projects/{pid}/messages", json={"content": "Explain"})
         detail = wait_detail(client, pid, lambda d: d["project"]["status"] == "failed")
@@ -198,6 +211,21 @@ def test_explicit_model_uses_its_effort_default_not_previous_models():
         manager.catalog = catalog
         assert (await manager.resolve(config("new")))["effort"] == "medium"
         assert (await manager.resolve(config()))["effort"] == "high"
-        with pytest.raises(ValueError, match="not supported"):
-            await manager.resolve(config("new", effort="high"))
+        assert (await manager.resolve(config("new", effort="high")))["effort"] == "high"
+    asyncio.run(exercise())
+
+
+def test_explicit_new_model_does_not_inherit_previous_provider():
+    async def exercise():
+        manager = RuntimeManager()
+        async def catalog(agent, refresh=False):
+            return {"ready": True, "name": "fixture", "default_model": "previous",
+                    "default_effort": "high", "default_provider": "previous-provider",
+                    "models": [{"id": "previous", "provider": "previous-provider"},
+                               {"id": "known-new", "provider": "new-provider"}]}
+        manager.catalog = catalog
+        selected = await manager.resolve(config("unlisted-new"))
+        assert selected["provider"] is None and selected["effort"] is None
+        assert (await manager.resolve(config("known-new")))["provider"] == "new-provider"
+        assert (await manager.resolve(config()))["provider"] == "previous-provider"
     asyncio.run(exercise())

@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from autoresearch.runner import CodexRunner, infrastructure_failure
+from autoresearch.activity import project_event
 
 
 FAKE_CLI = r'''#!/usr/bin/env python3
@@ -35,7 +36,7 @@ for line in sys.stdin:
  with LOG.open('a') as f: f.write(json.dumps(msg)+'\n')
  method=msg.get('method')
  if not method:
-  if msg.get('id')==900: finish('interrupted')
+  if msg.get('id')==900: finish()
   continue
  if 'id' not in msg: continue
  rid=msg['id']
@@ -46,7 +47,7 @@ for line in sys.stdin:
   account=None if MODE=='signed_out' else {'type':'chatgpt','email':'private@example.test'}
   send({'id':rid,'result':{'account':account,'requiresOpenaiAuth':True}})
  elif method=='config/read':
-  send({'id':rid,'result':{'config':{'mcp_servers':{'external':{}},'plugins':{'example':{}}}}})
+  send({'id':rid,'result':{'config':{'mcp_servers':{'external':{}},'features':{'multi_agent':True},'plugins':{'example':{}}}}})
  elif method=='thread/start':
   if MODE=='rpc_error':
    send({'id':rid,'error':{'code':-32602,'message':'Invalid sandbox config'}})
@@ -65,13 +66,18 @@ for line in sys.stdin:
   send({'id':rid,'result':{'turn':{'id':'turn-1','items':[],'status':'inProgress'}}})
   if MODE in ('hang','ignore_interrupt'): continue
   if MODE=='approval':
-   send({'id':900,'method':'item/commandExecution/requestApproval','params':{'command':'outside-project'}}); continue
+   send({'id':900,'method':'item/commandExecution/requestApproval','params':{'command':'outside-project'}})
+   event('turn/plan/updated',{'threadId':THREAD,'turnId':'turn-1','plan':[]}); continue
   if MODE=='user_input':
    send({'id':900,'method':'item/tool/requestUserInput','params':{'questions':[]}}); continue
   if MODE=='unknown_request':
    send({'id':900,'method':'example/unsupported','params':{}}); continue
   if MODE=='model_error':
    event('error',{'threadId':THREAD,'error':{'message':'Model unavailable'},'willRetry':False}); continue
+  if MODE=='retry_then_success':
+   event('error',{'threadId':THREAD,'turnId':'turn-1','error':{'message':'Connection interrupted'},'willRetry':True})
+  if MODE=='error_unspecified':
+   event('error',{'threadId':THREAD,'turnId':'turn-1','error':{'message':'Transient diagnostic'}})
   if MODE=='sandbox_failure':
    event('item/completed',{'threadId':THREAD,'turnId':'turn-1','item':{'type':'commandExecution','status':'failed','aggregatedOutput':'bwrap: No permissions to create a new namespace'}})
   if MODE=='mcp_approval_failure':
@@ -118,7 +124,7 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
-    async def test_streaming_final_text_schema_and_scoped_permissions(self):
+    async def test_streaming_final_text_schema_and_native_permissions(self):
         schema = {"type": "object", "properties": {"decision": {"type": "string"}},
                   "required": ["decision"], "additionalProperties": False}
         result = await self.runner().run(self.root, "Research this", self.event,
@@ -133,15 +139,15 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         requests = {m.get("method"): m.get("params") for m in self.requests()}
         self.assertIn("initialized", requests)
         thread = requests["thread/start"]
-        self.assertEqual(thread["approvalPolicy"], "never")
+        self.assertNotIn("approvalPolicy", thread)
+        self.assertNotIn("sandbox", thread)
         # Native skills, project instructions, MCP and web defaults are inherited.
         self.assertEqual(thread["config"], {})
         turn = requests["turn/start"]
         self.assertEqual(turn["outputSchema"], schema)
         self.assertNotIn("effort", turn)
-        self.assertEqual(turn["sandboxPolicy"]["writableRoots"], [str(self.root.resolve())])
-        self.assertFalse(turn["sandboxPolicy"]["networkAccess"])
-        self.assertTrue(turn["sandboxPolicy"]["excludeSlashTmp"])
+        self.assertNotIn("sandboxPolicy", turn)
+        self.assertNotIn("approvalPolicy", turn)
         self.assert_reaped()
 
     async def test_no_session_id_starts_new_threads_and_roles_keep_workspace_capabilities(self):
@@ -153,7 +159,7 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([x for x in requests if x.get("method") == "thread/start"]), 2)
         self.assertFalse(any(x.get("method") in {"thread/resume", "thread/fork"} for x in requests))
         last = [x for x in requests if x.get("method") == "turn/start"][-1]
-        self.assertEqual(last["params"]["sandboxPolicy"]["type"], "workspaceWrite")
+        self.assertNotIn("sandboxPolicy", last["params"])
         threads = [x for x in requests if x.get("method") == "thread/start"]
         self.assertNotIn("web_search", threads[-1]["params"]["config"])
 
@@ -232,12 +238,17 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(result.error)
                 self.assert_reaped()
 
-    async def test_approval_user_input_and_unknown_requests_fail_closed(self):
-        for mode, expected in (("approval", {"decision": "cancel"}),
+    async def test_unhandled_interactions_are_visible_and_do_not_cancel_recovery(self):
+        for mode, expected in (("approval", {"decision": "decline"}),
                                ("user_input", {"answers": {}}), ("unknown_request", None)):
             with self.subTest(mode=mode):
                 result = await self.runner(mode).run(self.root, "x", self.event, self.cancel)
-                self.assertIsNotNone(result.error)
+                self.assertIsNone(result.error)
+                warning = [e for e in self.events if e["method"] == "runner/interactionUnavailable"][-1]
+                self.assertTrue(warning["payload"]["requires_user_input"])
+                self.assertEqual(warning["type"], "warning")
+                if mode == "approval":
+                    self.assertEqual(warning["payload"]["request"]["command"], "outside-project")
                 replies = [x for x in self.requests() if x.get("id") == 900]
                 self.assertEqual(len(replies), 1)
                 if expected is not None:
@@ -259,6 +270,43 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.error, "cancelled")
         self.assert_reaped()
 
+    async def test_native_approval_waits_for_user_without_blocking_notifications(self):
+        waiting = asyncio.Event()
+        answer = asyncio.get_running_loop().create_future()
+        async def callback(event):
+            await self.event(event)
+            if event["type"] == "interaction_request":
+                waiting.set()
+                return await answer
+        task = asyncio.create_task(self.runner("approval").run(self.root, "x", callback, self.cancel))
+        await asyncio.wait_for(waiting.wait(), 2)
+        for _ in range(50):
+            if any(e["method"] == "turn/plan/updated" for e in self.events):
+                break
+            await asyncio.sleep(.01)
+        self.assertFalse(task.done())
+        self.assertTrue(any(e["method"] == "turn/plan/updated" for e in self.events))
+        self.assertFalse(any(m.get("id") == 900 for m in self.requests()))
+        answer.set_result({"decision": "accept"})
+        result = await asyncio.wait_for(task, 3)
+        self.assertIsNone(result.error)
+        self.assertEqual(next(m["result"] for m in self.requests() if m.get("id") == 900), {"decision": "accept"})
+
+    async def test_cancel_releases_pending_user_input(self):
+        waiting = asyncio.Event()
+        answer = asyncio.get_running_loop().create_future()
+        async def callback(event):
+            if event["type"] == "interaction_request":
+                waiting.set()
+                return await answer
+        task = asyncio.create_task(self.runner("user_input").run(self.root, "x", callback, self.cancel))
+        await asyncio.wait_for(waiting.wait(), 2)
+        self.cancel.set()
+        result = await asyncio.wait_for(task, 3)
+        self.assertEqual(result.error, "cancelled")
+        self.assertTrue(answer.cancelled())
+        self.assert_reaped()
+
     async def test_callback_failure_terminates_model_work(self):
         async def broken(event):
             raise RuntimeError("database unavailable")
@@ -276,7 +324,30 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_terminal_model_error_does_not_wait_for_turn_completion(self):
         result = await self.runner("model_error").run(self.root, "x", self.event, self.cancel)
         self.assertEqual(result.error, "Model unavailable")
+        event = next(e for e in self.events if e["method"] == "error")
+        self.assertEqual(event["type"], "error")
+        self.assertEqual(project_event(event, self.root)["status"], "failed")
         self.assert_reaped()
+
+    async def test_native_retry_preserves_diagnostic_without_showing_execution_failed(self):
+        result = await self.runner("retry_then_success").run(self.root, "x", self.event, self.cancel)
+        self.assertIsNone(result.error)
+        event = next(e for e in self.events if e["method"] == "error")
+        self.assertEqual(event["type"], "retrying")
+        self.assertEqual(event["payload"]["error"]["message"], "Connection interrupted")
+        self.assertTrue(event["payload"]["willRetry"])
+        self.assertEqual(project_event(event, self.root)["status"], "running")
+        self.assertFalse(any(e["type"] == "error" for e in self.events))
+        self.assertIn("completed", [e["type"] for e in self.events])
+        self.assert_reaped()
+
+    async def test_unspecified_native_error_is_a_warning_until_a_terminal_result(self):
+        result = await self.runner("error_unspecified").run(self.root, "x", self.event, self.cancel)
+        self.assertIsNone(result.error)
+        event = next(e for e in self.events if e["method"] == "error")
+        self.assertEqual(event["type"], "warning")
+        self.assertEqual(event["payload"]["error"]["message"], "Transient diagnostic")
+        self.assertFalse(any(e["type"] == "error" for e in self.events))
 
     async def test_retry_diagnostics_preserve_cause_without_raw_stderr(self):
         result = await self.runner("retry", timeout_seconds=1.5).run(
@@ -345,16 +416,18 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         requests = {m.get("method"): m.get("params") for m in self.requests()}
         thread = requests["thread/start"]
         self.assertEqual(thread["sandbox"], "read-only")
-        self.assertFalse(thread["config"]["features"]["shell_tool"])
-        self.assertTrue(thread["config"]["mcp_servers"]["autoresearch"]["required"])
-        self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["tools"],
-                         {name: {"approval_mode": "approve"} for name in ("execute", "job_status", "job_cancel")})
-        self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["enabled_tools"], ["execute", "job_status", "job_cancel"])
-        self.assertEqual(thread["config"]["mcp_servers"]["autoresearch"]["args"][-1], "write")
+        self.assertFalse(thread["config"]["features.shell_tool"])
+        self.assertNotIn("features", thread["config"])
+        self.assertNotIn("mcp_servers", thread["config"])
+        self.assertTrue(thread["config"]["mcp_servers.autoresearch"]["required"])
+        self.assertEqual(thread["config"]["mcp_servers.autoresearch"]["tools"],
+                         {name: {"approval_mode": "approve"} for name in ("execute", "job_status", "job_cancel", "job_list")})
+        self.assertEqual(thread["config"]["mcp_servers.autoresearch"]["enabled_tools"], ["execute", "job_status", "job_cancel", "job_list"])
+        self.assertEqual(thread["config"]["mcp_servers.autoresearch"]["args"][-1], "write")
         self.assertEqual(requests["turn/start"]["sandboxPolicy"]["type"], "readOnly")
 
     async def test_gpu_capability_reaches_agent_and_activity_without_exposing_credentials(self):
-        execution = {"ready": True, "gpu": True, "gpu_details": {
+        execution = {"ready": True, "network": True, "gpu": True, "gpu_details": {
             "mode": "auto", "physical_present": True, "devices": ["/dev/nvidia4"],
             "driver": {"available": True, "device_count": 1},
             "framework": {"python": "/usr/local/bin/python3", "status": "available",
@@ -370,7 +443,9 @@ class RunnerProtocolTests(unittest.IsolatedAsyncioTestCase):
         thread = next(m["params"] for m in self.requests() if m.get("method") == "thread/start")
         self.assertIn(json.dumps(execution["gpu_details"]), thread["developerInstructions"])
         self.assertNotIn("GPU device access are unavailable", thread["developerInstructions"])
-        child_env = thread["config"]["mcp_servers"]["autoresearch"]["env"]
+        self.assertIn("network capability measured in this executor: true", thread["developerInstructions"])
+        self.assertNotIn("Command networking is unavailable", thread["developerInstructions"])
+        child_env = thread["config"]["mcp_servers.autoresearch"]["env"]
         self.assertEqual(child_env["CUDA_VISIBLE_DEVICES"], "0")
         self.assertEqual(child_env["LD_LIBRARY_PATH"], environment["LD_LIBRARY_PATH"])
         self.assertEqual(child_env["AUTORESEARCH_SANDBOX_GPU"], "auto")

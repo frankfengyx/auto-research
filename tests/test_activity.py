@@ -2,6 +2,8 @@
 import asyncio
 import json
 from pathlib import Path
+import shlex
+import sys
 import tempfile
 import threading
 import time
@@ -10,9 +12,10 @@ from unittest.mock import patch
 
 import httpx
 
-from autoresearch.activity import ActivityProjection, READ_BYTES, project_event
+from autoresearch.activity import ActivityProjection, READ_BYTES, SNAPSHOT_VERSION, project_event
 from autoresearch.app import create_app
 from autoresearch.store import now
+from autoresearch.persistent_jobs import JobStore
 
 
 def event(item, complete=True):
@@ -81,6 +84,58 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
         assert len(data["items"]) == 2
         assert data["items"][1]["status"] == "completed"
         assert data["items"][1]["command"] == "python3 experiment.py"
+
+    async def test_completed_turn_keeps_live_managed_job_and_refreshes_until_completion(self):
+        jobs = JobStore(self.root)
+        script = "import time; time.sleep(1); print('real local job result')"
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+        job_id = await jobs.start(command, True, None)
+        try:
+            record = event({"type": "mcpToolCall", "id": "launch", "server": "autoresearch", "tool": "execute",
+                            "arguments": {"command": command}, "result": {"content": [{"type": "text", "text": json.dumps({
+                                "job_id": job_id, "status": "running"})}]}})
+            self.write([record])
+            self.store.update(self.rid, status="completed", finished_at=now())
+            first = await self.response()
+            item = next(item for item in first["items"] if item["id"] == "job:" + job_id)
+            assert first["items"][0]["status"] == "completed"
+            assert item["status"] == "running" and "finished_at" not in item
+            terminal = await jobs.snapshot(job_id, 5)
+            assert terminal["status"] == "completed" and "real local job result" in terminal["output"]
+            second = await self.response()
+            item = next(item for item in second["items"] if item["id"] == "job:" + job_id)
+            assert item["status"] == "completed" and item["exit_code"] == 0
+            assert item["status_source"] == "managed_job_registry"
+            assert json.loads(self.log.read_text())["payload"]["item"]["result"]["content"][0]["text"] == record["payload"]["item"]["result"]["content"][0]["text"]
+            snapshot = json.loads(self.store.safe_path(self.pid, f"logs/{self.rid}-activity.json").read_text())
+            assert next(item for item in snapshot["items"] if item["id"] == "job:" + job_id)["status"] == "running"
+        finally:
+            await jobs.cancel(job_id)
+
+    async def test_unknown_managed_job_is_not_reported_as_success(self):
+        job_id = "job_" + "f" * 32
+        self.write([event({"type": "mcpToolCall", "id": "launch", "server": "autoresearch", "tool": "execute",
+                          "result": {"content": [{"type": "text", "text": json.dumps({"job_id": job_id, "status": "completed"})}]}})])
+        self.store.update(self.rid, status="completed", finished_at=now())
+        data = await self.response()
+        item = next(item for item in data["items"] if item["id"] == "job:" + job_id)
+        assert item["status"] == "interrupted" and "could not be confirmed" in item["detail"]
+        assert "exit_code" not in item
+
+    async def test_lost_supervisor_clears_old_exit_claim_without_editing_history(self):
+        job_id = "job_" + "a" * 32
+        self.write([event({"type": "mcpToolCall", "id": "launch", "server": "autoresearch", "tool": "execute",
+                          "result": {"content": [{"type": "text", "text": json.dumps({"job_id": job_id,
+                            "status": "completed", "exitStatus": {"exitCode": 0}})}]}})])
+        self.store.update(self.rid, status="completed", finished_at=now())
+        unknown = {"status": "interrupted", "exit_code": None, "error": "Supervisor missing; outcome unknown"}
+        with patch("autoresearch.persistent_jobs.JobStore.read", return_value=unknown):
+            data = await self.response()
+        item = next(item for item in data["items"] if item["id"] == "job:" + job_id)
+        assert item["status"] == "interrupted" and "outcome unknown" in item["detail"]
+        assert "exit_code" not in item and "finished_at" not in item
+        saved = json.loads(self.log.read_text())["payload"]["item"]["result"]["content"][0]["text"]
+        assert json.loads(saved)["status"] == "completed"
 
     async def test_hidden_reasoning_final_json_deltas_and_credentials_are_not_public(self):
         secret = "TEST_CREDENTIAL_123"
@@ -216,6 +271,32 @@ class ActivityTests(unittest.IsolatedAsyncioTestCase):
         file = next(i for i in data["items"] if i["label"] == "Read report")
         self.assertEqual(file["kind"], "file")
         self.assertEqual(file["status"], "completed")
+
+    async def test_old_retry_error_logs_rebuild_stale_projection_without_changing_evidence(self):
+        self.write([
+            {"type": "error", "method": "error", "payload": {"willRetry": True, "retry": 2}},
+            event({"type": "commandExecution", "id": "recovered", "command": "echo recovered", "exitCode": 0}),
+        ])
+        original = self.log.read_bytes()
+        self.store.update(self.rid, status="completed", finished_at=now())
+        previous_run = self.store.get(self.rid, "run")
+        snapshot = self.store.safe_path(self.pid, f"logs/{self.rid}-activity.json")
+        snapshot.write_text(json.dumps({"version": 1, "cursor": len(original), "truncated": False,
+            "updated_at": now(), "skip_line": False,
+            "items": [{"id": "run-error", "kind": "stage", "status": "failed", "label": "Execution error"}]}))
+        data = await self.response()
+        assert data["source"] == "history" and not data["catching_up"]
+        assert not any(item["status"] == "failed" for item in data["items"])
+        assert next(item for item in data["items"] if item["kind"] == "retry")["status"] == "completed"
+        assert json.loads(snapshot.read_text())["version"] == SNAPSHOT_VERSION
+        assert self.log.read_bytes() == original
+        assert self.store.get(self.rid, "run") == previous_run
+
+    async def test_only_explicit_will_retry_errors_are_projected_as_retries(self):
+        for flag, kind, status in [(True, "retry", "running"), (False, "stage", "failed"),
+                                   (None, "stage", "failed"), ("true", "stage", "failed")]:
+            item = project_event({"type": "error", "payload": {"willRetry": flag}}, self.root)
+            assert item["kind"] == kind and item["status"] == status
 
 
 if __name__ == "__main__":

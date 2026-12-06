@@ -34,6 +34,7 @@ class RuntimeManager:
     def __init__(self, injected_runner=None):
         self.injected_runner = injected_runner
         self.factories = {}
+        self.session_pool = None
         self._cache: dict[str, tuple[float, dict]] = {}
 
     def create(self, runtime: dict):
@@ -42,15 +43,17 @@ class RuntimeManager:
         if agent in self.factories:
             return self.factories[agent](deepcopy(config))
         if agent == "codex" and self.injected_runner is not None:
+            if hasattr(self.injected_runner, "session_pool") and self.session_pool is not None:
+                self.injected_runner.session_pool = self.session_pool
             return self.injected_runner
         if agent == "codex":
             from .runner import CodexRunner
-            return CodexRunner(runtime=config)
+            return CodexRunner(runtime=config, session_pool=self.session_pool)
         if agent == "workbuddy":
             from .workbuddy_runner import WorkBuddyRunner
-            return WorkBuddyRunner(runtime=config)
+            return WorkBuddyRunner(runtime=config, session_pool=self.session_pool)
         from .external_runners import KimiRunner, QwenRunner
-        return {"qwen": QwenRunner, "kimi": KimiRunner}[agent](runtime=config)
+        return {"qwen": QwenRunner, "kimi": KimiRunner}[agent](runtime=config, session_pool=self.session_pool)
 
     async def catalog(self, agent: str, refresh=False) -> dict:
         if agent not in self.NAMES:
@@ -81,10 +84,18 @@ class RuntimeManager:
         if not catalog["ready"]:
             raise ValueError(catalog.get("error") or f"{catalog['name']} is not ready")
         effective = {**config}
-        for key in ("model", "provider"):
-            if effective[key] is None:
-                effective[key] = catalog.get("default_" + key)
         models = catalog.get("models", [])
+        if effective["model"] is None:
+            effective["model"] = catalog.get("default_model")
+        if effective["provider"] is None:
+            if config["model"] is None:
+                effective["provider"] = catalog.get("default_provider")
+            else:
+                # A different model must not inherit the previous model's provider.
+                providers = {m["provider"] for m in models
+                             if m["id"] == config["model"] and m.get("provider") is not None}
+                if len(providers) == 1:
+                    effective["provider"] = next(iter(providers))
         selected = [m for m in models if m["id"] == effective["model"] and
                     (m.get("provider") is None or m.get("provider") == effective["provider"])]
         if effective["effort"] is None:
@@ -93,17 +104,8 @@ class RuntimeManager:
                 effective["effort"] = catalog.get("default_effort")
             elif selected:
                 effective["effort"] = selected[0].get("default_effort")
-        if config["model"] is not None and models and not selected:
-            raise ValueError("The selected model is not available in this runtime's model catalog")
-        providers = catalog.get("providers", [])
-        if config["provider"] is not None and providers and config["provider"] not in providers:
-            raise ValueError("The selected provider is not configured for this runtime")
-        if selected:
-            if effective["effort"] is None:
-                effective["effort"] = selected[0].get("default_effort")
-            efforts = selected[0].get("efforts", [])
-            if effective["effort"] is not None and effective["effort"] not in efforts:
-                raise ValueError("The selected reasoning effort is not supported by this model")
-        elif effective["effort"] is not None and catalog.get("capabilities", {}).get("effort") is False:
-            raise ValueError("This runtime does not support a reasoning-effort override")
+        # Catalogs are hints for defaults and selectors, not exhaustive allowlists.
+        # Forward explicit choices to the native runtime, which owns validation.
+        if selected and effective["effort"] is None:
+            effective["effort"] = selected[0].get("default_effort")
         return RuntimeConfig.model_validate(effective).model_dump()

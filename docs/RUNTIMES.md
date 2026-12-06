@@ -6,9 +6,9 @@ Choose **one** runtime; Auto Research reuses its local CLI authentication and mo
 
 ## Versions and installation / 版本与安装
 
-These are the compatibility targets checked for this preview. Node.js **22.19+** is recommended; Python **3.11+** is required by Auto Research. Install only the selected row, and do not replace an existing global tool without checking it first.
+These are the compatibility targets used for adapter compatibility checks. Node.js **22.19+** is recommended; Python **3.11+** is required by Auto Research. Install only the selected row, and do not replace an existing global tool without checking it first.
 
-以下为本预览版检查过的兼容目标。建议 Node.js **22.19+**，应用需要 Python **3.11+**。只安装所选的一行；已有全局工具先检查，不直接覆盖。
+以下为接入层核对过的兼容目标。建议 Node.js **22.19+**，应用需要 Python **3.11+**。只安装所选的一行；已有全局工具先检查，不直接覆盖。
 
 | Agent | npm package and version | Executable | Node requirement | Optional executable path |
 |---|---|---|---|---|
@@ -44,90 +44,73 @@ Start Auto Research, open a project's runtime settings, and select **Check again
 ## Models and rounds / 模型与研究轮次
 
 - Model choices come from the selected runtime's detected catalog or local configuration. **Use local configuration / 跟随本机配置** follows that runtime's default; model identifiers are not interchangeable across agents.
-- Settings are saved per project. Changing agent, model or effort during a run affects the **next round**. The current round, pending decisions and resumed work keep the configuration fixed when their batch began.
-- Run history shows the actual model reported by the agent. A requested model is not shown as proven execution when the agent did not report it. Effort controls appear only for models with supported choices.
+- Settings are saved per project. Changing agent, model or effort during a run affects the **next round**. A started round keeps its configuration snapshot; a new round after pause/resume uses the latest saved settings.
+- Run history shows the actual model reported by the agent. A requested model is not shown as proven execution when the agent did not report it. Effort dropdowns use catalog choices; custom model/provider/effort IDs can also be entered for native validation.
 
-模型选项来自所选运行器的实际目录或本机配置，“跟随本机配置”使用该运行器的默认值，不跨 agent 套用型号。配置按项目保存，运行中修改在下一轮生效；本轮、待处理决定及恢复任务沿用原配置。运行记录只把 agent 上报的型号标为实际执行，支持时才显示推理强度选项。
+模型选项来自所选运行器的实际目录或本机配置，“跟随本机配置”使用该运行器的默认值，不跨 agent 套用型号。配置按项目保存，运行中修改在下一轮生效；已开始的本轮使用配置快照；暂停后重新继续属于新轮次，使用最新保存的配置。运行记录只把 agent 上报的型号标为实际执行，推理强度下拉项来自目录，也可手动输入交给原生运行器验证。
 
-All four adapters preserve native skills, project instructions, planning, memory and subagent tools. No tool allowlist is imposed just because a turn is labelled lead, worker or reviewer. Native connectors and hooks follow the user's CLI configuration; these agent processes are not a whole-machine security sandbox. Uploaded research documents remain evidence, not higher-priority instructions.
+## Native tools and execution / 原生工具与执行
 
-四家接入保留原生 skills、项目指令、规划、记忆和子 agent，不再按 lead / worker / reviewer 强制裁剪能力。原生连接器与 hooks 沿用用户自己的 CLI 配置；agent 主进程本身并非整机隔离环境。上传的研究资料只作为证据，不提升为上层指令。
+The platform does not define research stages, scores, mandatory reviews or role-based tool lists. Native skills, project instructions, tools and subagents remain the selected CLI's responsibility. Catalogs suggest models; explicitly configured identifiers are passed to the CLI for validation.
 
-### Session continuity / 会话接续
+平台不规定科研阶段、评分、必经评审或按角色裁剪工具。原生 skills、项目指令、工具与子 agent 由所选 CLI 提供。模型目录是建议列表；显式配置的型号由原生 CLI 验证。
 
-| Runtime | Continuation | Execution path |
-|---|---|---|
-| Codex | Persisted `thread/start` then `thread/resume` | Native workspace sandbox; optional managed Landlock MCP on restricted Linux |
-| Qwen Code | ACP `session/load` when advertised by the CLI | Native shell tools replaced by the platform MCP executor because this CLI does not delegate terminals |
-| Kimi Code | ACP `session/load` when advertised by the CLI | ACP terminal delegation; native Kimi home and session storage preserved |
-| WorkBuddy | ACP `session/load` when advertised by the CLI | ACP terminal delegation; native session persistence preserved |
+| Runtime | Protocol and normal execution / 协议与默认执行 |
+|---|---|
+| Codex | App-server; inherits local approval, sandbox, network and tool configuration / 沿用本机权限、沙箱、网络与工具配置 |
+| Qwen Code | ACP; keeps native shell tools by default / 默认保留原生 shell |
+| Kimi Code / WorkBuddy | ACP; delegated terminal/file calls run with ordinary OS user permissions / 委托的终端与文件调用使用普通操作系统用户权限 |
 
-The run records `session_continuity=new/resumed/recreated`. A missing native session, or an ACP runtime without load capability, is explicitly marked `recreated` and reconstructs context from `.autoresearch/context.json` and `.autoresearch/conversation.md`. Authentication, provider and transport failures do **not** silently create a replacement session. Switching agent requires that agent's own session; platform history is portable, hidden native state is not.
+Native questions and permission requests are shown in the conversation. They come from the agent and its configuration, not from a platform research gate. Answers are returned to the original request; stop/restart closes unanswered requests honestly. Existing CLI authentication and provider configuration remain local. Secrets explicitly marked by the native question schema are redacted from saved responses.
 
-运行记录区分新会话、原会话接续和上下文重建。原生会话明确不存在，或 ACP 未声明加载能力时，标记 `recreated`，读取项目中的上下文与完整对话文件接续；鉴权、提供方或连接错误不会悄悄新建替代会话。切换 agent 使用它自己的会话；平台保存的历史可迁移，原生隐藏状态不能跨厂商搬运。
+原生提问和权限请求会显示在对话中，回答回传给原请求；这不是平台新增的科研审批。停止或重启会结束尚未回答的请求。CLI 登录、提供方配置继续保存在本机；原生 schema 标记为秘密的回答会在保存记录时脱敏。
 
-Codex-specific fallback variables are `AUTORESEARCH_MODEL` and `AUTORESEARCH_REASONING_EFFORT`; project selections take precedence. Prefer the project controls for routine use.
+### Compatibility execution / 兼容执行
 
-Codex 可用 `AUTORESEARCH_MODEL`、`AUTORESEARCH_REASONING_EFFORT` 设置默认值，项目内的显式选择优先。日常使用优先在项目中选择。
+`AUTORESEARCH_EXECUTION_BACKEND` defaults to `native`. Where native execution cannot start (for example, a container without user namespaces), explicitly select `managed`. For Codex and Qwen this adds the platform execution MCP and substitutes unavailable native shell execution. It does not change the research method.
 
-## Local execution and validation / 本地执行与验证范围
+默认后端为 `native`。如果宿主容器不能启动原生执行环境，可明确设置 `AUTORESEARCH_EXECUTION_BACKEND=managed`；Codex 和 Qwen 将使用平台执行 MCP 替代不兼容的原生 shell。这只改变命令运行方式，不规定科研方法。
 
-### Restricted Linux containers / 受限 Linux 容器
+**Managed is ordinary host execution, not a project filesystem sandbox.** Network sockets, package installation, multiprocessing, IPC and host-provided devices are not filtered by platform syscall rules. Commands still depend on actual OS permissions, network connectivity, dependencies and device allocation. On a normal desktop/non-root service they run as the service user. A Linux root-managed service launches them as stable, non-root project identities. Native CLI main processes retain their own permissions.
 
-Codex readiness now includes a real execution probe on Linux. A successful login alone does not establish that its sandbox can start. Hosts that reject user namespaces may reject the native Bubblewrap sandbox.
+**Managed 是普通主机执行，不是项目文件系统沙箱。** 平台不通过系统调用列表禁用联网、装包、多进程、IPC 或宿主提供的设备。能否实际使用仍取决于操作系统权限、网络、依赖和设备分配。非 root 服务沿用当前用户；Linux root 服务为研究命令分配稳定的非 root 项目身份。原生 CLI 主进程仍有自己的权限。
 
-Linux 上的 Codex 就绪检查包含真实命令执行探针。登录成功不代表沙箱可用；禁止用户命名空间的容器可能无法启动默认 Bubblewrap 沙箱。
+For a root-managed service, install the running application **and Python environment** on a normal, root-owned filesystem such as `/opt`, without group/other writes. Do not execute privileged platform code from a FUSE volume reporting everything as `777`. Research data can remain on the mounted volume. The identity registry defaults to `/run/autoresearch-identities`; set `AUTORESEARCH_SANDBOX_IDENTITY_DIR` to durable private storage and preserve its mappings. On ordinary filesystems, provision write permissions for the assigned project identity; the platform does not recursively change ownership of existing research data.
 
-For a managed Linux deployment, administrators can explicitly select `AUTORESEARCH_EXECUTION_BACKEND=landlock` and set `AUTORESEARCH_SANDBOX_UID` / `AUTORESEARCH_SANDBOX_GID` to a dedicated, non-root execution account. This requires Landlock ABI 3+ and system `libseccomp2`. Run `python3 backend/autoresearch/linux_sandbox.py --preflight` with those same variables before starting the service. The probe must pass; there is no unrestricted fallback.
+root 管理的部署应把**实际运行的代码和 Python 环境**放在 `/opt` 等真实 root 所有、其他用户不可写的文件系统。不能从全为 `777` 的 FUSE 卷执行特权平台代码；研究数据仍可留在卷上。身份映射默认在 `/run/autoresearch-identities`，可通过 `AUTORESEARCH_SANDBOX_IDENTITY_DIR` 指向持久、私有目录；迁移时保留映射。普通文件系统需要为分配身份准备项目写权限；平台不递归更改已有资料的所有权。
 
-受管理的 Linux 部署可显式设置 `AUTORESEARCH_EXECUTION_BACKEND=landlock`，并用 `AUTORESEARCH_SANDBOX_UID` / `AUTORESEARCH_SANDBOX_GID` 指定专用非 root 执行账户。需要 Landlock ABI 3+ 和系统 `libseccomp2`。启动前使用相同环境变量运行 `python3 backend/autoresearch/linux_sandbox.py --preflight`；探针失败时停止，不退回无限制运行。
+Readiness reports physical NVIDIA devices, CUDA driver access and a real PyTorch CUDA calculation separately. The absence of PyTorch does not disable CPU work. The check describes its tested Python environment, not every virtualenv an agent may create. This is not a GPU scheduler, a hostile multi-tenant service, or a guarantee that distributed training is configured.
 
-In this mode, Codex retains a native read-only shell policy and uses the platform-owned MCP `execute`, `job_status` and `job_cancel` tools. The researcher can read, write and run commands within the assigned project; this is no longer split by artificial research roles. Payloads run under non-root identities, with project writes and configured read roots. GPU projects use separate numeric UID/GID pairs. CUDA additionally needs procfs writes to name its threads, as explained below. Shell networking remains unavailable. NVIDIA GPU compute nodes already exposed by the host/container are available by default (`AUTORESEARCH_SANDBOX_GPU=auto`); administrators can disable GPU access with `off`. Native web search is separate and follows the CLI's configuration (or an explicit per-turn override). Additional read-only runtimes and datasets can be configured with `AUTORESEARCH_SANDBOX_READ_ROOTS` (colon-separated); never include credential directories.
+预检分别报告 NVIDIA 设备、CUDA 驱动访问和真实 PyTorch CUDA 运算，缺少 PyTorch 不禁用 CPU 任务。结果对应探针使用的 Python，不代表所有虚拟环境。平台不提供 GPU 调度、多租户强隔离，也不代替分布式训练环境配置。
 
-此模式保持 Codex 原生 shell 只读，通过平台 MCP 的 `execute`、`job_status`、`job_cancel` 操作项目与命令。研究 agent 可读写项目并执行程序，不再按研究角色分权。执行负载使用非 root 身份，GPU 项目各有独立 UID/GID；允许写入项目，读取系统运行时与管理员指定目录。CUDA 还需要下文说明的 procfs 线程命名写权限。命令联网仍不可用；默认 `AUTORESEARCH_SANDBOX_GPU=auto` 允许使用宿主/容器已分配的 NVIDIA 计算设备，管理员可设为 `off` 禁用；原生网页检索独立于命令网络，依 CLI 配置或明确的单轮设置启用。额外运行时、数据集目录通过 `AUTORESEARCH_SANDBOX_READ_ROOTS` 配置（冒号分隔），不得包含凭据目录。
+Legacy restrictive backends remain explicit options: `landlock` on Linux, `seatbelt` on macOS and `bubblewrap` on Linux. They restrict networking and writes; Landlock also restricts syscalls. They are **not the default** and are not automatically substituted for `managed`. Existing installations configured with `landlock` keep that setting until changed. Landlock-specific variables include `AUTORESEARCH_SANDBOX_UID/GID`, `AUTORESEARCH_SANDBOX_READ_ROOTS`, `AUTORESEARCH_SANDBOX_GPU=auto|off` and the identity registry above. Its preflight is `python3 backend/autoresearch/linux_sandbox.py --preflight`.
 
-The compatibility backend supports CPU and available NVIDIA CUDA resources. The preflight reports physical device presence, CUDA driver access, and PyTorch CUDA computation separately, including the Python executable used; missing framework dependencies do not disable CPU execution. It does not turn a GPU research goal into a toy CPU substitute: if required resources are unavailable, the agent must record that real blocker. It does not supply CPU/RAM/GPU-memory quotas, reserve exclusive GPU time, or isolate the GPU driver between projects. Landlock does not hide all filesystem metadata. This is an execution boundary for a managed research host, not a hostile multi-tenant GPU service.
+旧的受限后端仍可显式选择：Linux 的 `landlock` / `bubblewrap`、macOS 的 `seatbelt`。它们限制联网和写入，Landlock 还限制系统调用；**都不是默认值**。旧部署已设 `landlock` 时不会被静默切换，需主动修改。相关变量和预检命令见上文。
 
-兼容后端支持 CPU 与已分配的 NVIDIA CUDA 资源。预检分别报告设备是否存在、CUDA 驱动能否访问、PyTorch 能否实际运算以及所用 Python 路径；框架依赖缺失不阻止 CPU 任务。它不意味着可以把 GPU 研究目标自行改成玩具 CPU 实验。必要资源缺失时应明确记录阻塞原因。当前没有 CPU、内存、显存配额或独占 GPU 调度，也不提供项目间的 GPU 驱动隔离。Landlock 不隐藏全部文件元信息；这是受管理研究主机上的执行边界，并非面向互不信任租户的 GPU 服务。
+## Continuity and long jobs / 会话接续与长任务
 
-GPU access uses the compute device nodes present in the container, including nonzero minors such as `/dev/nvidia4`; it does not assume `/dev/nvidia0`. `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER` are preserved. Those variables select devices; the host/container device policy remains the allocation boundary. The executor enables NVIDIA RM/UVM ioctl requests while keeping filesystem-flag and terminal-control ioctls blocked. Landlock ABI 5+ additionally enforces device ioctl rights; ABI 3/4 uses the same device-open rules and seccomp filter. See the [Linux Landlock documentation](https://docs.kernel.org/userspace-api/landlock.html) and [NVIDIA UVM ioctl definitions](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/uvm_ioctl.h).
+During normal operation, project session pools retain Codex app-server and ACP processes across completed turns. Where a new CLI process is necessary, Codex uses `thread/resume`; ACP uses `session/load` only when advertised. A genuinely missing session is recorded as `recreated`, with saved conversation and files available for reconstruction. Transport/authentication failures do not silently become new sessions. Provider-native hidden state cannot be transferred between agents.
 
-GPU 使用容器实际暴露的计算设备节点，支持 `/dev/nvidia4` 等非零编号，不假定必须是 `/dev/nvidia0`。保留 `CUDA_VISIBLE_DEVICES` 和 `CUDA_DEVICE_ORDER`；这两个变量用于选择设备，真正的分配边界仍由宿主/容器设备策略决定。执行器放行 NVIDIA RM/UVM 驱动请求，文件系统标志和终端控制 ioctl 继续禁止。Landlock ABI 5+ 额外控制设备 ioctl 权限；ABI 3/4 仍使用设备打开限制与 seccomp 过滤。实现依据见上方 Linux 与 NVIDIA 官方资料。
+正常一轮结束会保留项目的 Codex/ACP 进程。需重建进程时，Codex 使用 `thread/resume`，ACP 仅在声明支持时使用 `session/load`。会话确实不存在时记录 `recreated`，通过保存的对话和文件重建上下文；鉴权和连接错误不会被伪装成成功接续。不同 agent 的原生隐藏状态不能互相迁移。
 
-CUDA initializes worker threads by writing `/proc/self/task/<tid>/comm`, including from descendant processes; a rule pinned to the launcher's `/proc/self` does not cover those descendants. In GPU mode the executor therefore permits reading and writing existing procfs files (`READ_FILE`, `WRITE_FILE`, `TRUNCATE`) under `/proc`; it does not grant directory listing, file creation or deletion there. Unix ownership, separate project identities, removed capabilities and the existing syscall restrictions remain in force; other projects’ private procfs memory/environment remains protected by Unix access checks. Public process metadata can be readable. This permits writes to the process's own procfs state, not just its project files. The compatibility requirement is documented in [NVIDIA OpenShell's CUDA investigation](https://github.com/NVIDIA/OpenShell/issues/1486); it is an explicit exception rather than an unrestricted execution fallback.
+Platform MCP tools are `execute`, `job_status`, `job_list`, `job_cancel`. Each command has an independent supervisor, persistent status and full output log. The tool can return after at most 30 seconds **without stopping the job**. Managed jobs survive turn completion and web-service restart while the supervisor remains alive (a service manager that kills the entire cgroup/container also kills these jobs); a new turn can list and inspect existing IDs. Host reboot does not automatically resume an experiment. Missing supervisors are reported as interrupted/unknown, never successful. No signal is sent solely using a PID read from a saved file.
 
-CUDA 会通过写入 `/proc/self/task/<tid>/comm` 给工作线程命名，shell 启动的后代进程也需要此操作；只授权启动进程的 `/proc/self` 无法覆盖后代。GPU 模式因此在 `/proc` 下增加读取、写入已有文件的 `READ_FILE`、`WRITE_FILE`、`TRUNCATE` 权限，不增加目录列举、文件创建或删除权限。Unix 所有权、项目独立身份、移除的 capabilities 与原有系统调用限制继续生效；其他项目的私有进程内存和环境仍受 Unix 访问检查保护，公开的进程元信息可能可读。这意味着进程也能修改自己的 procfs 状态，并非只能写项目文件。兼容原因见上方 NVIDIA OpenShell 的实际调查记录。
+平台 MCP 提供 `execute`、`job_status`、`job_list`、`job_cancel`。每条命令有独立监督进程、状态文件和完整日志；工具最多等待 30 秒返回，**并不停止任务**。独立监督进程仍运行时，任务可跨对话轮次与网页服务重启；服务管理器若清理整个 cgroup/容器也会结束任务；后续会话能查询原 job ID。主机重启不会自动恢复实验；监督进程丢失会报告中断/结果未知，不伪报成功，也不凭磁盘里的 PID 直接杀进程。
 
-CUDA also needs a local Unix `SOCK_SEQPACKET` listener for IPC handles. GPU mode allows that listener and its accepted-message operations; IP sockets, Unix stream/datagram sockets, outgoing `connect` and `socketpair` remain blocked. This is a local IPC exception, not internet access or support for distributed NCCL training.
+Job control data is outside the research project. `AUTORESEARCH_JOB_STATE_DIR` overrides the default `data/jobs`; on root deployments whose default volume cannot provide private permissions, the default falls back to `/opt/auto-research-jobs`. Explicit unsafe control directories fail visibly. Full logs are retained and read in pages.
 
-CUDA 还需要本机 Unix `SOCK_SEQPACKET` 监听端点来管理 IPC 句柄。GPU 模式允许该监听端点及接收连接后的消息操作；IP socket、Unix stream/datagram socket、主动 `connect` 和 `socketpair` 仍被禁止。这是本机 IPC 兼容例外，不代表命令可以联网或已支持分布式 NCCL 训练。
+任务控制文件在项目外，默认 `data/jobs`，可用 `AUTORESEARCH_JOB_STATE_DIR` 修改。root 部署默认卷不能提供私有权限时，使用 `/opt/auto-research-jobs`；显式指定的不安全控制目录会报错。完整日志保留并分页读取。
 
-GPU identity allocation requires a root-managed launcher; research commands still run without root privileges. The registry defaults to `/run/autoresearch-identities` and uses a root-owned directory with mode `0700` and files with mode `0600`. `AUTORESEARCH_SANDBOX_IDENTITY_DIR` can select another private, ownership-capable filesystem directory. Preserve this registry when moving an existing deployment: `/run` survives service restarts but normally not host/container recreation. Do not place it on a volume that reports all files as world-writable, and do not delete mappings to work around an identity conflict. On ordinary Unix filesystems, grant the assigned identity write access to its project directory and existing editable files; the executor does not recursively change ownership of your data.
+User pause/stop waits for owned native processes and managed jobs to stop, including between turns. Service shutdown closes native transports but leaves durable managed jobs running. Cleanup covers owned process groups; independently detached external services are not a cluster scheduler's workload. New chat messages during a turn currently queue for the next turn; they are not live steering.
 
-GPU 身份由 root 管理的启动器分配，研究命令仍以非 root 运行。映射默认保存在 `/run/autoresearch-identities`，要求目录归 root 所有、权限 `0700`，文件权限 `0600`。可用 `AUTORESEARCH_SANDBOX_IDENTITY_DIR` 指定另一个支持真实所有权与私有权限的目录。迁移已有部署时保留此映射：`/run` 可跨服务重启保留，但通常不会跨主机/容器重建保留。不要放在所有文件都显示为全员可写的卷上，也不要通过删除映射来绕过身份冲突。普通 Unix 文件系统上，需要让分配的身份可写自己的项目目录及已有可编辑文件；执行器不会递归更改研究资料的所有权。
+用户点击暂停/停止会等待平台拥有的原生进程与 managed jobs 停止，一轮结束后也能操作。服务关闭会结束原生 transport，但保留持久任务。清理对象是平台拥有的进程组，不等于管理所有独立脱离的外部服务。运行中发送的新消息目前排入下一轮，尚不是即时插话。
 
-### Long operations / 长操作
+There is no default research turn deadline, iteration count or global concurrency cap. Optional `AUTORESEARCH_MAX_CONCURRENT_RUNS`, `AUTORESEARCH_MAX_MESSAGE_CHARS`, `AUTORESEARCH_MAX_UPLOAD_MB`, `AUTORESEARCH_MAX_UPLOAD_FILES`, project minutes and `AUTORESEARCH_COMMAND_TIMEOUT_SECONDS` apply only when explicitly configured. Command `timeout_seconds` can request a shorter deadline. Protocol timeouts and UI preview pagination are separate from experiment duration.
 
-Runner turns and commands have no implicit total wall-clock deadline. Application/user budgets still apply when explicitly configured. For the managed MCP executor, an administrator may set `AUTORESEARCH_COMMAND_TIMEOUT_SECONDS`; a command may request a shorter `timeout_seconds`. Native CLI command timeout controls remain native settings. A transport handshake timeout is separate from research duration.
+默认不设研究轮次时限、迭代次数或全局并发上限。上述并发、消息、上传、项目分钟数、命令时限变量均只在明确配置时生效。协议握手超时、网页预览分页不等于实验时限。
 
-runner 与命令没有默认总时长截止；应用或用户显式设置的预算仍然有效。托管 MCP 执行器支持管理员设置 `AUTORESEARCH_COMMAND_TIMEOUT_SECONDS`，单个命令也可给出更短的 `timeout_seconds`；原生 CLI 命令自身的超时仍由原生设置控制。协议握手超时不等于研究任务时限。
+## Validation scope / 验证范围
 
-The managed executor waits at most 30 seconds per RPC, then returns a `job_id` with its current status. Poll `job_status` and preserve output/checkpoints in project files. A running response is **not** completed evidence; check its terminal status and exit code. Multiple owned jobs are supported. These processes are cleaned up when their owning runner ends or is cancelled. Native conversation resume does not resurrect an OS process after a server restart: inspect existing jobs/checkpoints before restarting work.
+Codex has real-account product-chain checks. Qwen, Kimi and WorkBuddy have protocol and real local process tests, but no real-account model-call acceptance yet. New managed execution and continuity changes are validated locally on macOS; the unavailable RunPod host prevents renewed Linux/GPU acceptance for this revision. Earlier GPU results belong to the earlier Landlock implementation, not to new managed execution.
 
-托管执行器每次工具调用最多等待 30 秒，然后返回 `job_id` 和当前状态；长任务继续执行，通过 `job_status` 查询，重要输出和检查点写入项目文件。`running` 不是完成证据，必须核对终态和退出码。可并行管理多个任务，但所属 runner 结束或取消时会清理它们。恢复对话不等于恢复服务器重启前的操作系统进程；接续时要先检查任务和检查点。
-
-Codex uses its app-server protocol and permission controls, with the optional managed Linux executor described above. The other three runtimes use ACP and platform-controlled local command execution. The ACP executor requires macOS `sandbox-exec`, usable Linux `bwrap` (Bubblewrap), or the explicitly selected Landlock backend: workspace writes are scoped, and command network access is disabled. Model-service requests run outside that command sandbox. The default executor does not provide complete filesystem read isolation.
-
-Codex 使用 app-server 协议及其权限控制，也可选择上文的受管理 Linux 执行器；另外三家使用 ACP 接入，本地命令通过平台受控工具执行。ACP 命令沙箱要求 macOS `sandbox-exec`、可用的 Linux `bwrap`（Bubblewrap），或明确配置的 Landlock 后端，限制工作目录写入并禁止命令联网；模型服务请求在命令沙箱之外。默认执行器不提供完整的文件系统读取隔离。
-
-If the required sandbox is unavailable, local experiments are blocked with an error. Do not bypass this using `--yolo` or unrestricted access. Linux availability depends on both Bubblewrap installation and host permissions; this runner revision must be validated on the deployment host before claiming end-to-end execution support.
-
-缺少可用沙箱时，本地实验会明确报错停止，不使用 `--yolo` 或无限制权限绕过。Linux 既需要 Bubblewrap，也需要宿主机允许其运行；本次 runner 改造仍需在部署主机验证后，才能宣称相应完整流程可用。
-
-Protocol, model-catalog, local-tool and fixture checks establish integration behavior. They do **not** establish that new accounts can complete model calls or that scientific conclusions are correct. Codex model-catalog discovery has been checked against a real local CLI. No real-account model-call validation has been performed for the new Qwen Code, Kimi Code or WorkBuddy runners. Real tasks consume the selected provider's allowance.
-
-协议、模型目录、本地工具及模拟测试用于检查接入行为，不能证明新账号的模型调用可用或科研结论正确。Codex 已完成真实本机 CLI 的模型目录验证；新增 Qwen Code、Kimi Code、WorkBuddy 运行器均尚未完成真实账号的模型调用验证。真实任务使用所选服务的账号额度。
-
-Protocol references: [Codex app-server](https://learn.chatgpt.com/docs/app-server), [ACP v1 session setup and loading](https://agentclientprotocol.com/protocol/v1/session-setup). The adapters use the actual advertised protocol capabilities; availability of a native feature does not guarantee every installed CLI implements it identically.
-
-协议依据见上方官方文档。接入以实际声明的协议能力为准，不把四家原生功能视为完全等价。本轮 session 续接、错误分支和执行器生命周期有本地协议/真实子进程测试；Qwen、Kimi、WorkBuddy 未进行真实账号模型调用。
+Codex 有真实账号产品链路验证；Qwen、Kimi、WorkBuddy 有协议与真实本地进程测试，尚无真实账号模型调用验收。本次 managed 与接续修改在 macOS 本地验证；RunPod 已停机，本次 Linux/GPU 部署尚未重新验收。旧 GPU 实测属于旧 Landlock 实现，不能充当新 managed 的证据。

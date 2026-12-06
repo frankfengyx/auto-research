@@ -1,6 +1,6 @@
 """Codex app-server stdio adapter (protocol checked against CLI 0.173.0-alpha.4.1).
 
-One owned subprocess per turn; native project threads persist across turns. No model work happens in
+An optional project session pool keeps native processes alive across turns. No model work happens in
 status(). The caller owns scheduling, approvals, artifact registration and JSON
 validation. Codex's workspace sandbox limits writes, not all filesystem reads.
 """
@@ -21,7 +21,7 @@ import tempfile
 from typing import Any, Awaitable, Callable
 
 
-EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+EventCallback = Callable[[dict[str, Any]], Awaitable[Any]]
 
 
 def _subprocess_environment() -> dict[str, str]:
@@ -96,12 +96,14 @@ async def execution_preflight(server, cwd: Path, backend: str) -> dict:
     if backend == "landlock":
         from .linux_sandbox import preflight
         return await preflight()
+    if backend == "managed":
+        from .managed_executor import preflight
+        return await preflight()
     if backend != "native":
         raise _TransportError("Unknown AUTORESEARCH_EXECUTION_BACKEND; execution is blocked")
     reply = await server.request("command/exec", {
         "command": ["/bin/sh", "-c", "printf autoresearch-execution-ok"],
         "cwd": str(cwd), "timeoutMs": 5000,
-        "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
     })
     if reply.get("exitCode") != 0 or "autoresearch-execution-ok" not in reply.get("stdout", ""):
         raise _TransportError("Codex execution sandbox is unavailable on this host. "
@@ -122,6 +124,8 @@ class _AppServer:
         self.write_lock = asyncio.Lock()
         self.failure: Exception | None = None
         self.closing = False
+        self.interaction_handler = None
+        self.handlers: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         self.process = await asyncio.create_subprocess_exec(
@@ -167,26 +171,46 @@ class _AppServer:
             raise _TransportError("Codex event backlog exceeded the runner limit") from exc
 
     async def _server_request(self, message: dict) -> None:
-        # This prototype cannot promote permissions or manufacture user answers.
         method = message["method"]
         responses = {
-            "item/commandExecution/requestApproval": {"decision": "cancel"},
-            "item/fileChange/requestApproval": {"decision": "cancel"},
+            "item/commandExecution/requestApproval": {"decision": "decline"},
+            "item/fileChange/requestApproval": {"decision": "decline"},
             "item/permissions/requestApproval": {"permissions": {}, "scope": "turn"},
             "item/tool/requestUserInput": {"answers": {}},
             "mcpServer/elicitation/request": {"action": "decline"},
-            "execCommandApproval": {"decision": "abort"},
-            "applyPatchApproval": {"decision": "abort"},
+            "execCommandApproval": {"decision": {"denied": {"rejection": "No interactive client is connected"}}},
+            "applyPatchApproval": {"decision": {"denied": {"rejection": "No interactive client is connected"}}},
         }
         response = {"id": message["id"]}
+        if method in responses and self.interaction_handler is not None:
+            try:
+                answer = await self.interaction_handler(message)
+                if isinstance(answer, dict):
+                    response["result"] = answer
+                    await self.send(response)
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                response["error"] = {"code": -32603, "message": "Could not complete the user interaction"}
+                await self.send(response)
+                self._enqueue({"method": "runner/interactionUnavailable", "params": {
+                    "requestMethod": method, "requires_user_input": True,
+                    "message": "Could not deliver this interaction to the user; the tool request was not approved."}})
+                return
         if method in responses:
             response["result"] = responses[method]
         else:
             response["error"] = {"code": -32601, "message": "Client capability not supported"}
         await self.send(response)
-        self._enqueue({"method": "runner/blocked", "params": {
+        self._enqueue({"method": "runner/interactionUnavailable", "params": {
             "requestMethod": method,
-            "message": "Codex requested an unsupported action or user input; no permission was granted.",
+            "requires_user_input": True,
+            "request": {key: value for key, value in (message.get("params") or {}).items()
+                        if key in {"command", "reason", "questions", "message", "toolName"}},
+            "message": "This interactive request could not be completed by the adapter; "
+                       "no permission or user answer was fabricated. The agent may continue using other tools "
+                       "or ask the user in the conversation.",
         }})
 
     async def _read(self) -> None:
@@ -201,7 +225,9 @@ class _AppServer:
                     raise _TransportError("Codex sent an invalid protocol message")
                 if "method" in message:
                     if "id" in message:
-                        await self._server_request(message)
+                        task = asyncio.create_task(self._server_request(message))
+                        self.handlers.add(task)
+                        task.add_done_callback(self.handlers.discard)
                     else:
                         self._enqueue(message)
                 elif "id" in message:
@@ -301,10 +327,10 @@ class _AppServer:
                 transport = getattr(process, "_transport", None)
                 if transport:
                     transport.close()
-        for task in self.tasks:
+        for task in [*self.tasks, *self.handlers]:
             task.cancel()
-        if self.tasks:
-            await asyncio.gather(*self.tasks, return_exceptions=True)
+        if self.tasks or self.handlers:
+            await asyncio.gather(*self.tasks, *self.handlers, return_exceptions=True)
         for future in self.pending.values():
             if not future.done():
                 future.cancel()
@@ -314,7 +340,7 @@ class CodexRunner:
     def __init__(self, binary: str | None = None, timeout_seconds: float | None = None,
                  model: str | None = None, request_timeout: float = 30,
                  interrupt_grace_seconds: float = 3, reasoning_effort: str | None = None,
-                 runtime: dict | None = None):
+                 runtime: dict | None = None, session_pool=None):
         self.binary = binary or os.environ.get("AUTORESEARCH_CODEX_BIN") or shutil.which("codex")
         self.timeout_seconds = timeout_seconds
         self.model = model or os.environ.get("AUTORESEARCH_MODEL")
@@ -326,10 +352,9 @@ class CodexRunner:
             self.reasoning_effort = runtime.get("effort")
         self.request_timeout = request_timeout
         self.interrupt_grace_seconds = interrupt_grace_seconds
+        self.session_pool = session_pool
         if min(request_timeout, interrupt_grace_seconds) <= 0 or (timeout_seconds is not None and timeout_seconds <= 0):
             raise ValueError("Runner time limits must be positive")
-        if self.reasoning_effort not in {None, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
-            raise ValueError("Unsupported Codex reasoning effort")
 
     async def status(self) -> dict:
         result = {"installed": False, "available": False, "ready": False,
@@ -341,7 +366,8 @@ class CodexRunner:
                       capabilities={"model_listing": True, "effort": True, "structured_output": True,
                                     "read_only": False, "workspace_write": True, "cancel": True, "web": True,
                                     "native_sessions": True, "skills": True, "native_multi_agent": True,
-                                    "background_tasks": "native; owned process lifetime, no restart reattachment"})
+                                    "background_tasks": ("native processes survive normal turns; stop or service shutdown closes them"
+                                                         if self.session_pool is not None else "native; owned process lifetime, no restart reattachment")})
         if not self.binary:
             result["error"] = "Codex CLI was not found. Install Codex and sign in locally."
             return result
@@ -430,6 +456,8 @@ class CodexRunner:
             result.error = "cancelled"
             return result
         server = _AppServer(self.binary, cwd, self.request_timeout)
+        lease = None
+        completed_normally = False
         messages: dict[str, dict] = {}
         deltas: dict[str, str] = {}
         last_retry_error = ""
@@ -438,6 +466,30 @@ class CodexRunner:
             await on_event({"type": kind, "method": method, "payload": payload,
                             "role": role, "thread_id": result.thread_id,
                             "turn_id": result.turn_id, **extra})
+
+        async def background_event(message: dict) -> None:
+            method, data = message.get("method", ""), message.get("params") or {}
+            if method == "item/reasoning/summaryTextDelta" or (data.get("item") or {}).get("type") == "reasoning":
+                return
+            visible = {"item/started", "item/completed", "item/commandExecution/outputDelta",
+                       "item/fileChange/outputDelta", "turn/plan/updated", "turn/diff/updated",
+                       "runner/interactionUnavailable", "runner/transportError", "error"}
+            if method not in visible:
+                return
+            kind = "warning" if method in {"runner/interactionUnavailable", "runner/transportError"} else "activity"
+            if method == "error":
+                kind = "error" if data.get("willRetry") is False else "retrying" if data.get("willRetry") is True else "warning"
+            await on_event({"type": kind,
+                "method": method, "payload": {**data, "background": True}, "role": role,
+                "thread_id": data.get("threadId") or result.thread_id,
+                "turn_id": data.get("turnId") or result.turn_id})
+
+        async def interaction_request(message: dict):
+            params = message.get("params") or {}
+            return await on_event({"type": "interaction_request", "request_id": str(message["id"]),
+                "method": message["method"], "params": params, "role": role,
+                "thread_id": params.get("threadId") or result.thread_id,
+                "turn_id": params.get("turnId") or result.turn_id})
 
         def collect(item: dict) -> None:
             if item.get("type") == "agentMessage":
@@ -451,42 +503,51 @@ class CodexRunner:
             return list(messages.values())[-1].get("text", "") if messages else "".join(deltas.values())
 
         async def execute() -> None:
-            nonlocal last_retry_error
-            await server.start()
+            nonlocal last_retry_error, server, lease, completed_normally
+            if self.session_pool is not None:
+                lease = await self.session_pool.acquire(self.binary, cwd, self.request_timeout, background_event)
+                server = lease.server
+            else:
+                await server.start()
+            server.interaction_handler = interaction_request
             # Preserve native project instructions, skills, planning, memory,
             # subagents and configured integrations. The adapter only supplies
-            # execution boundaries and explicit per-turn overrides.
+            # explicitly selected compatibility execution and per-turn overrides.
             overrides = {}
             if allow_web is not None:
                 overrides["web_search"] = "live" if allow_web else "disabled"
             backend = os.environ.get("AUTORESEARCH_EXECUTION_BACKEND", "native")
             execution = None
-            if backend == "landlock":
+            if backend in {"managed", "landlock"}:
                 from .linux_sandbox import SAFE_ENV
+                from .managed_executor import RUNTIME_ENV
                 execution = await execution_preflight(server, cwd, backend)
-                overrides["features"] = {"shell_tool": False, "unified_exec": False}
+                # Dotted overrides preserve all other native configuration.
+                # config/read returns resolved fields which are not a valid
+                # input table to replay (e.g. features.network_proxy).
+                overrides["features.shell_tool"] = False
+                overrides["features.unified_exec"] = False
                 executor = Path(__file__).with_name("runner_mcp.py")
-                overrides["mcp_servers"] = {"autoresearch": {
+                overrides["mcp_servers.autoresearch"] = {
                     "enabled": True, "required": True,
-                    "enabled_tools": ["execute", "job_status", "job_cancel"],
+                    "enabled_tools": ["execute", "job_status", "job_cancel", "job_list"],
                     "command": sys.executable,
                     "default_tools_approval_mode": "prompt",
                     "tools": {name: {"approval_mode": "approve"} for name in
-                              ("execute", "job_status", "job_cancel")},
+                              ("execute", "job_status", "job_cancel", "job_list")},
                     "args": [str(executor), str(cwd), "write"],
                     "env": {key: value for key, value in os.environ.items()
                             if key in {"AUTORESEARCH_EXECUTION_BACKEND", "AUTORESEARCH_SANDBOX_UID",
                                        "AUTORESEARCH_SANDBOX_GID", "AUTORESEARCH_SANDBOX_READ_ROOTS",
                                        "AUTORESEARCH_COMMAND_TIMEOUT_SECONDS", "AUTORESEARCH_SANDBOX_GPU",
-                                       "AUTORESEARCH_SANDBOX_IDENTITY_DIR"} | SAFE_ENV},
+                                       "AUTORESEARCH_SANDBOX_IDENTITY_DIR", "AUTORESEARCH_JOB_STATE_DIR"} | SAFE_ENV | RUNTIME_ENV},
                     # Each RPC yields within 30s; this is not the job lifetime.
                     "tool_timeout_sec": 65,
-                }}
+                }
             elif backend != "native":
                 raise _TransportError("Unknown AUTORESEARCH_EXECUTION_BACKEND; execution is blocked")
             if self.reasoning_effort is not None:
                 overrides["model_reasoning_effort"] = self.reasoning_effort
-            writable = backend != "landlock"
             instructions = (
                 "Work in this research project: " + str(cwd) + ". "
                 "Use your native skills, planning, memory and subagents as useful. "
@@ -495,25 +556,30 @@ class CodexRunner:
                 "Inspect existing jobs/checkpoints before restarting work; native conversation history "
                 "does not prove that an old process is still running. State real blocked operations honestly."
             )
-            if backend == "landlock":
+            if backend in {"managed", "landlock"}:
                 instructions += (
-                    " This host cannot run Codex native shell. Use autoresearch MCP execute for local "
-                    "file reads, writes and commands. It provides a non-root Landlock execution boundary, "
-                    "project writes and configured read roots. Command networking is unavailable; "
-                    "native web search is separate and may remain available. Installed "
-                    "tools within those read roots are usable. execute can return a running job_id: use "
-                    "job_status to follow it and job_cancel to stop it. Jobs are owned by this runner "
-                    "and are cleaned up when it exits; finish or checkpoint them before ending the turn."
+                    " This deployment selected the compatibility executor for commands. Use autoresearch "
+                    "MCP execute for local file reads, writes and commands. The execution backend is "
+                    + backend + ". Its actual capabilities are reported below. execute can return a "
+                    "running job_id: use job_status to follow it and "
+                    "job_cancel to stop it. Managed jobs persist across normal turns and service restarts "
+                    "while the host stays running. Inspect job_list and job_status before resubmission. "
+                    "Explicit user stop can cancel jobs; host shutdown does not transparently resume them."
                 )
+                if execution is not None:
+                    instructions += (" Command network capability measured in this executor: "
+                                     + json.dumps(execution.get("network")) + ".")
                 if execution and execution.get("gpu_details"):
                     instructions += (" GPU capability measured in this executor: "
                         + json.dumps(execution["gpu_details"], ensure_ascii=False)
                         + ". These are separate checks of hardware visibility, CUDA driver access, and "
                           "the tested Python framework. Use available GPU resources when useful; "
                           "a missing framework does not mean the server lacks a GPU.")
-            params = {"cwd": str(cwd), "approvalPolicy": "never",
-                      "sandbox": "workspace-write" if writable else "read-only",
-                      "developerInstructions": instructions, "config": overrides}
+            params = {"cwd": str(cwd), "developerInstructions": instructions, "config": overrides}
+            if backend in {"managed", "landlock"}:
+                # Only this explicitly selected compatibility backend replaces
+                # native shell execution. Native deployments inherit CLI policy.
+                params["sandbox"] = "read-only"
             if self.model:
                 params["model"] = self.model
             if self.provider:
@@ -541,15 +607,10 @@ class CodexRunner:
             result.resolved_runtime = {"agent": "codex", "model": started.get("model"),
                                        "provider": started.get("modelProvider"),
                                        "effort": started.get("reasoningEffort")}
-            # Apply the full policy again at turn start: no inherited extra roots,
-            # temp directory writes or network permissions.
-            policy = ({"type": "workspaceWrite", "writableRoots": [str(cwd)],
-                       "networkAccess": False, "excludeSlashTmp": True,
-                       "excludeTmpdirEnvVar": True} if writable else
-                      {"type": "readOnly", "networkAccess": False})
             turn_params = {"threadId": result.thread_id, "cwd": str(cwd),
-                           "approvalPolicy": "never", "sandboxPolicy": policy,
                            "input": [{"type": "text", "text": prompt, "text_elements": []}]}
+            if backend in {"managed", "landlock"}:
+                turn_params["sandboxPolicy"] = {"type": "readOnly"}
             if self.reasoning_effort is not None:
                 turn_params["effort"] = self.reasoning_effort
             if output_schema is not None:
@@ -571,13 +632,19 @@ class CodexRunner:
                 message = await server.events.get()
                 method, data = message.get("method", ""), message.get("params") or {}
                 if data.get("threadId") not in (None, result.thread_id):
+                    await background_event(message)
                     continue
-                if data.get("turnId") not in (None, result.turn_id):
+                event_turn = data.get("turnId") or ((data.get("turn") or {}).get("id") if method == "turn/completed" else None)
+                if event_turn not in (None, result.turn_id):
+                    await background_event(message)
                     continue
                 if method in {"runner/transportError", "runner/blocked"}:
                     result.error = data["message"]
                     await emit("blocked" if method.endswith("blocked") else "error", method, data)
                     return
+                if method == "runner/interactionUnavailable":
+                    await emit("warning", method, data)
+                    continue
                 if method == "item/agentMessage/delta":
                     key = data.get("itemId", "last")
                     deltas[key] = deltas.get(key, "") + data.get("delta", "")
@@ -604,6 +671,7 @@ class CodexRunner:
                                         or completed.get("status") or "Turn did not complete")
                     result.text = final_text()
                     await emit("completed", method, data)
+                    completed_normally = completed.get("status") == "completed"
                     return
                 elif method == "thread/tokenUsage/updated":
                     await emit("usage", method, data)
@@ -611,7 +679,11 @@ class CodexRunner:
                                 "turn/plan/updated", "turn/diff/updated"}:
                     await emit("activity", method, data)
                 elif method == "error":
-                    await emit("error", method, data)
+                    # Native retry notifications carry the method name "error"
+                    # even while the turn remains live. Preserve the diagnostic
+                    # without projecting a recoverable connection as run failure.
+                    kind = "error" if data.get("willRetry") is False else "retrying" if data.get("willRetry") is True else "warning"
+                    await emit(kind, method, data)
                     last_retry_error = (data.get("error") or {}).get("message", "Codex model error")
                     if data.get("willRetry") is False:
                         result.error = last_retry_error
@@ -643,6 +715,7 @@ class CodexRunner:
                 result.error = reason + (": " + last_retry_error if last_retry_error else "")
                 await emit("error", "runner/" + reason, {"message": result.error}, message=result.error)
         except asyncio.CancelledError:
+            result.error = "cancelled"
             await interrupt()
             raise
         except Exception as exc:
@@ -651,7 +724,10 @@ class CodexRunner:
             execution.cancel()
             cancellation.cancel()
             await asyncio.gather(execution, cancellation, return_exceptions=True)
-            await server.close()
+            if lease is not None:
+                await self.session_pool.release(lease, keep_alive=completed_normally and not result.error)
+            elif self.session_pool is None:
+                await server.close()
             if not result.text:
                 result.text = final_text()
         return result

@@ -32,7 +32,7 @@ For the agent carrying out an installation request: complete setup, startup and 
 
 4. **Verify / 验证**
 
-   Against the actual port, verify `GET /api/health` returns 200 and `ok: true`, and `GET /` serves the built UI. Inspect `GET /api/runtimes?refresh=true`: find the chosen agent's `installed`, `ready`, `error` and model catalog. These routes are defined in `backend/autoresearch/app.py`. Confirm the process remains alive; open the UI if browser tools are available. Verify the selected agent's local execution support as described in RUNTIMES.md; do not enable unrestricted execution to bypass a missing sandbox.
+   Against the actual port, verify `GET /api/health` returns 200 and `ok: true`, and `GET /` serves the built UI. Inspect `GET /api/runtimes?refresh=true`: find the chosen agent's `installed`, `ready`, `error` and model catalog. These routes are defined in `backend/autoresearch/app.py`. Confirm the process remains alive; open the UI if browser tools are available. Verify the selected agent's local execution support as described in RUNTIMES.md; preserve native configuration by default. If native execution cannot start, follow the documented managed backend setup rather than silently changing permissions.
 
    使用实际端口检查：`GET /api/health` 返回 200 且 `ok: true`；`GET /` 返回构建后的界面；从 `GET /api/runtimes?refresh=true` 检查所选 agent 的 `installed`、`ready`、`error` 和模型目录。路由位于 `backend/autoresearch/app.py`。确认服务持续存活，有浏览器工具时打开界面。按运行器指南核对本地执行支持，不为绕过缺失沙箱启用无限制执行。
 
@@ -42,9 +42,9 @@ For the agent carrying out an installation request: complete setup, startup and 
 
 5. **Hand over / 交付**
 
-   Give the actual URL, install directory, chosen runtime/version, verification results, and stop/restart instructions. Explain that agent/model settings are selected when creating a project; later changes apply to the next conversation turn. Messages sent during an active turn are queued. Pause interrupts the turn; after pause or service restart, the user explicitly continues. The application preserves conversation and files, without automatically replaying work or taking over external training jobs. For a remote server, provide an SSH tunnel such as `ssh -L 8000:127.0.0.1:8000 user@server`, adjusting both ports as needed; the browser uses the tunnel's local port.
+   Managed jobs may still run after stopping the web service; inspect jobs and use project stop when the user wants experiments stopped. Give the actual URL, install directory, chosen runtime/version, verification results, and stop/restart instructions. Explain that agent/model settings are selected when creating a project; later changes apply to the next conversation turn. Messages sent during an active turn are queued. Pause interrupts the turn; after pause or service restart, the user explicitly continues. The application preserves conversation and files, without automatically replaying work or taking over external training jobs. For a remote server, provide an SSH tunnel such as `ssh -L 8000:127.0.0.1:8000 user@server`, adjusting both ports as needed; the browser uses the tunnel's local port.
 
-   告诉用户实际 URL、安装目录、所选 agent 和版本、检查结果及停止/重启方式。新建项目时选择 agent 和模型，后续修改在下一对话回合生效；运行中发送的消息会排队。暂停会中断当前回合，暂停或服务重启后由用户明确继续。应用保留聊天与文件，不自动重跑，也不自动接管外部训练作业。服务器使用 SSH 转发，例如 `ssh -L 8000:127.0.0.1:8000 user@server`，按需调整两端端口，浏览器访问本地转发端口。
+   停止网页服务后 managed jobs 可能仍在运行；用户要停止实验时，先核查任务并使用项目停止操作。告诉用户实际 URL、安装目录、所选 agent 和版本、检查结果及停止/重启方式。新建项目时选择 agent 和模型，后续修改在下一对话回合生效；运行中发送的消息会排队。暂停会中断当前回合，暂停或服务重启后由用户明确继续。应用保留聊天与文件，不自动重跑，也不自动接管外部训练作业。服务器使用 SSH 转发，例如 `ssh -L 8000:127.0.0.1:8000 user@server`，按需调整两端端口，浏览器访问本地转发端口。
 
    Point to the editable `skills/research/SKILL.md`, `memory/user.md` and `memory/agent.md` in the project file tree. They provide optional methods and selective long-term experience; they do not impose stage approvals. New projects have no application-imposed step count or default turn timeout. Users may set an optional time limit in project preferences.
 

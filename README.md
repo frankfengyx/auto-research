@@ -38,7 +38,7 @@ The center remains a conversation. Open files from the left to inspect them on t
 - `memory/user.md` holds your own experience and preferences; `memory/agent.md` is for occasional, durable lessons with useful evidence paths. Routine progress does not need to become memory.
 - `RESEARCH.md` is an optional project note. Existing references, outputs and failed attempts stay available.
 
-New messages sent during a run queue for the next turn. Agent/model changes also apply to the next turn. Native sessions are reused where supported; when a new session is needed, the agent receives paths to the saved conversation and project records. Pause interrupts the current turn. After a pause or service restart, explicitly continue when ready; the app does not automatically replay work or take over external training processes.
+New messages sent during a run queue for the next turn. Agent/model changes also apply to the next turn. Native sessions are reused where supported; when a new session is needed, the agent receives paths to the saved conversation and project records. Native questions and permission requests appear in the conversation. Pause/stop closes owned agent processes and managed experiments. Managed jobs survive ordinary turn completion and web-service restart; after interruption, explicitly continue when ready and inspect existing jobs before repeating work.
 
 Model choices come from the selected CLI's detected configuration or model catalog; reasoning effort appears only where supported. Runtime tools and session support differ—see [Runtime setup](docs/RUNTIMES.md). You do not need to install every agent or configure a separate application API key.
 
@@ -46,7 +46,7 @@ For a tiny no-GPU example, upload `examples/context-selection/benchmark.py` and 
 
 ## Configuration
 
-New projects have no application-imposed step count or default turn time limit. An optional time limit can be set in project preferences; it applies to subsequent turns. Local data stays in `data/`, which is excluded from the source release. Updating the application preserves existing projects and their records.
+New projects have no application-imposed step count or default turn time limit. An optional time limit can be set in project preferences; it applies to subsequent turns. Projects, conversation and file history stay in `data/`, excluded from the source release; root-managed job control and identity state may live elsewhere as described in the runtime guide. Updating the application preserves existing projects and their records.
 
 | Optional environment variable | Purpose |
 |---|---|
@@ -55,6 +55,6 @@ New projects have no application-imposed step count or default turn time limit. 
 
 For CLI paths, supported versions, and local execution requirements, see [Runtime setup](docs/RUNTIMES.md).
 
-The service is single-user and listens on localhost; for a server, use `ssh -L 8000:127.0.0.1:8000 user@server`. Process cleanup and research-session continuity do not provide a cluster scheduler or automatic training recovery after a service or machine restart.
+The service is single-user and listens on localhost; for a server, use `ssh -L 8000:127.0.0.1:8000 user@server`. Managed jobs can outlive the web service; machine restart still needs explicit inspection and recovery. The app is not a cluster scheduler.
 
 [Development and tests](docs/DEVELOPMENT.md) · [MIT license](LICENSE)

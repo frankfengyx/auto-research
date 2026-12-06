@@ -35,7 +35,8 @@ def wait_for(predicate, timeout=2):
     raise AssertionError("condition was not reached before timeout")
 
 
-def test_queued_project_cancels_without_waiting_for_other_slots(tmp_path):
+def test_queued_project_cancels_without_waiting_for_other_slots(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTORESEARCH_MAX_CONCURRENT_RUNS", "2")
     runner = BlockingRunner()
     with TestClient(create_app(tmp_path, runner)) as client:
         def start(name):
